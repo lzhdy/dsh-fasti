@@ -29,7 +29,7 @@ import { IntegrityError } from '../src/core/errors.ts';
 import { ensureDir, writeFileAtomic } from '../src/core/fsx.ts';
 import { mulberry32 } from '../src/memory/audit/metrics.ts';
 import type { Rng } from '../src/memory/audit/metrics.ts';
-import { normalizeLexicalText } from '../src/memory/gate.ts';
+import { normalizeLexicalText } from '../src/memory/lexical.ts';
 
 // ── 定值常量（预注册）───────────────────────────────────────────────────────
 
