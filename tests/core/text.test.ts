@@ -5,7 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { codePointLengthOf, codePointSlice } from '../../src/core/text.ts';
+import { codePointLengthOf, codePointSlice, normalizeLexicalText } from '../../src/core/text.ts';
 
 test('码点计数：ASCII/中文 BMP/astral/空串', () => {
   assert.equal(codePointLengthOf('abc'), 3);
@@ -38,4 +38,16 @@ test('码点切片与旧口径对照：含 astral 串切 n 个码点恰得 n 个
   for (let n = 0; n <= codePointLengthOf(s); n += 1) {
     assert.equal(codePointLengthOf(codePointSlice(s, 0, n)), n);
   }
+});
+
+test('词形规范化：ASCII 大写→小写、NFKC 全角→半角、空白折叠＋trim', () => {
+  assert.equal(normalizeLexicalText('ABC Def'), 'abc def');
+  assert.equal(normalizeLexicalText('ＡＢＣ１２３'), 'abc123', 'NFKC 全角转半角后小写');
+  assert.equal(normalizeLexicalText('a \t\n b'), 'a b', '空白折叠为单空格');
+  assert.equal(normalizeLexicalText('　Ｈｅｌｌｏ　　Ｗｏｒｌｄ '), 'hello world', '混合场景');
+  assert.equal(normalizeLexicalText('  '), '', '纯空白归一为空串');
+});
+
+test('词形规范化：CJK 原样保留（不做翻译/改写）', () => {
+  assert.equal(normalizeLexicalText('检索词 Test'), '检索词 test');
 });

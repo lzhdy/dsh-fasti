@@ -25,3 +25,13 @@ export function codePointSlice(text: string, start: number, end?: number): strin
   if (s >= e) return '';
   return cps.slice(s, e).join('');
 }
+
+/**
+ * 词形规范化原语：NFKC ＋ ASCII 小写 ＋ 空白折叠。
+ * 口径与 memory 层 normalizeLexicalText（gate.ts）相同——影子日志幂等键（预注册封存稿 §3.1）
+ * 在事件层需要同一口径；memory 层重造（批 5/6）时归并到本原语，消除双实现。
+ */
+export function normalizeLexicalText(text: string): string {
+  return text.normalize('NFKC').replace(/\s+/g, ' ').trim()
+    .replace(/[A-Z]/g, (ch) => ch.toLowerCase());
+}

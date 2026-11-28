@@ -12,6 +12,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
 
 import { EVENT_SCHEMA_VERSION } from '../../src/contract/event.ts';
@@ -19,12 +20,21 @@ import type { EventRecord } from '../../src/contract/event.ts';
 import { EventLog } from '../../src/source/event-log.ts';
 import { layoutOf } from '../../src/source/paths.ts';
 import { InMemoryBacklog, RETRY_BASE_DELAY_MS } from '../../src/event/backlog.ts';
-import { ClosurePipeline } from '../../src/event/closure.ts';
+import { ClosurePipeline, KEYWORD_PROMPT_SEGMENT } from '../../src/event/closure.ts';
 import type { ClosureFailure } from '../../src/event/closure.ts';
 import type { ExperienceReader, ReaderRef } from '../../src/event/anchor-refs.ts';
 import type { LLMPort, LLMSummarizeRequest, LLMSummarizeResponse } from '../../src/event/llm-port.ts';
 import { SUMMARY_PROMPT_VERSION } from '../../src/event/params.ts';
 import type { EventParams } from '../../src/event/params.ts';
+import { sha256Hex } from '../../src/core/hash.ts';
+import {
+  appendShadowWords,
+  buildShadowWordRow,
+  modelWordShadowPathOf,
+  readShadowWords,
+  resetShadowWordLogStats,
+  shadowWordLogStats,
+} from '../../src/event/shadow-word-log.ts';
 import { cleanupTempRoot, makeTempRoot } from '../helpers.ts';
 
 const BASE_TIME = '2026-11-08T10:00:00.000Z';
@@ -107,6 +117,8 @@ function makePipeline(
     readTexts?: (event: EventRecord) => string[];
     /** 事件成员指针对应的经历引用夹具（L2 成员包含闸点查面）。 */
     members?: readonly ReaderRef[];
+    /** state 目录（批 3：影子词日志落点）。 */
+    stateDir?: string;
   } = {},
 ): { log: EventLog; backlog: InMemoryBacklog; pipeline: ClosurePipeline } {
   const log = new EventLog(layoutOf(root).events);
@@ -118,6 +130,7 @@ function makePipeline(
     readTexts: overrides.readTexts ?? (() => ['用户问晚餐吃什么', '她列了三个选项']),
     // 默认事件指针 exp-1；L3 建表逐成员点查一次，缺成员整表 fail-closed。
     readExperience: readerOf(overrides.members ?? [memberRef('exp-1')]),
+    ...(overrides.stateDir === undefined ? {} : { stateDir: overrides.stateDir }),
     ...(overrides.params === undefined ? {} : { params: overrides.params }),
     ...(overrides.onFailure === undefined ? {} : { onFailure: overrides.onFailure }),
   });
@@ -939,6 +952,7 @@ test('双流职责：慢路径只追加派生字段 —— 快路径写的事实
       'summary_source',
       'summary_prompt_version',
       'summary_model',
+      'gist',           // 批 3：一句话概要（慢路径伴生展示字段，拍板 6 显式修订——有意的决定）
     ]);
     const changed = (Object.keys(after) as Array<keyof EventRecord>).filter(
       (key) => JSON.stringify(after[key]) !== JSON.stringify(before[key]),
@@ -1203,6 +1217,251 @@ test('P2 · 慢路径：全部候选都越界 → 候选为空，摘要照常落
     assert.deepEqual(current.boundary_candidates, [], '越界候选全被过滤');
     assert.equal(current.summary_quality, 'ready', '摘要照常落盘');
     assert.equal(current.summary, '她在读一篇论文。');
+  } finally {
+    cleanupTempRoot(root);
+  }
+});
+
+// ── 批 3：影子期前置改造集成（施工单 §3 红测清单 · closure 集成）────────────
+
+test('批3-closure-1 摘要版本写盘成功后影子行落盘（origin 分流＋fp_prompt＋模型指纹）', async () => {
+  const root = makeTempRoot();
+  try {
+    const port = new FakePort();
+    port.response = {
+      summary: '她打开了一个网页。',
+      keyPoints: [],
+      anchor_serials: [],
+      keywords: ['网页', 'Ｐａｇｅ'],
+      synonyms: ['浏览页面'],
+      model: 'test-model',
+    };
+    const { log, pipeline } = makePipeline(root, port, { stateDir: root });
+    log.appendVersion(makeEvent());
+
+    pipeline.enqueue('evt-1');
+    assert.equal(await pipeline.processOne(0), true);
+    assert.equal(log.currentOf('evt-1').version, 2, '摘要版本已推进（写盘成功）');
+
+    const rows = readShadowWords(root);
+    assert.equal(rows.length, 3);
+    assert.deepEqual(
+      rows.map((row) => `${row.origin}:${row.word}`).sort(),
+      ['model-keyword:Ｐａｇｅ', 'model-keyword:网页', 'model-synonym:浏览页面'].sort(),
+      'origin 按 keywords/synonyms 分流',
+    );
+    assert.ok(rows.every((row) => row.event_id === 'evt-1' && row.event_version === 2), '随摘要事件版本落盘');
+    assert.ok(rows.every((row) => row.fp_prompt === sha256Hex(KEYWORD_PROMPT_SEGMENT)), 'fp_prompt＝KEYWORD_PROMPT_SEGMENT 哈希');
+    assert.ok(rows.every((row) => row.fp_model === 'test-model'), 'fp_model 取溯源链既有值');
+  } finally {
+    cleanupTempRoot(root);
+  }
+});
+
+test('批3-closure-2 影子写失败不阻闭合（吞错＋计数），摘要照常落盘', async () => {
+  const root = makeTempRoot();
+  try {
+    fs.mkdirSync(modelWordShadowPathOf(root)); // 影子路径占成目录 → 写必失败
+    resetShadowWordLogStats();
+    const port = new FakePort();
+    port.response = {
+      summary: '她打开了一个网页。',
+      keyPoints: [],
+      anchor_serials: [],
+      keywords: ['词'],
+    };
+    const { log, pipeline } = makePipeline(root, port, { stateDir: root });
+    log.appendVersion(makeEvent());
+
+    pipeline.enqueue('evt-1');
+    assert.equal(await pipeline.processOne(0), true, '影子写失败不阻闭合管线');
+    assert.equal(log.currentOf('evt-1').summary_quality, 'ready', '摘要照常落盘');
+    assert.equal(shadowWordLogStats().writeFailures, 1, '写失败遥测计数');
+  } finally {
+    cleanupTempRoot(root);
+  }
+});
+
+test('批3-closure-3 gist 正常 → writeSummary 落位（随事件版本）', async () => {
+  const root = makeTempRoot();
+  try {
+    const port = new FakePort();
+    port.response = {
+      summary: '她打开了一个网页。',
+      keyPoints: [],
+      anchor_serials: [],
+      gist: '她打开了一个网页并仔细阅读了内容',
+    };
+    const { log, pipeline } = makePipeline(root, port);
+    log.appendVersion(makeEvent());
+
+    pipeline.enqueue('evt-1');
+    await pipeline.processOne(0);
+
+    const current = log.currentOf('evt-1');
+    assert.equal(current.gist, '她打开了一个网页并仔细阅读了内容', 'gist 随版本落位');
+  } finally {
+    cleanupTempRoot(root);
+  }
+});
+
+test('批3-closure-4 gist >60 码点 → 丢弃留空（断言无截断产物）＋遥测', async () => {
+  const root = makeTempRoot();
+  try {
+    const port = new FakePort();
+    port.response = {
+      summary: '她打开了一个网页。',
+      keyPoints: [],
+      anchor_serials: [],
+      gist: '词'.repeat(61),
+    };
+    const { log, pipeline } = makePipeline(root, port);
+    log.appendVersion(makeEvent());
+
+    pipeline.enqueue('evt-1');
+    await pipeline.processOne(0);
+
+    const current = log.currentOf('evt-1');
+    assert.equal(current.gist ?? null, null, 'gist 留空');
+    assert.notEqual(current.gist, '词'.repeat(60), '绝不截断——不存在 60 字截断产物');
+    assert.equal(pipeline.gistStats().tooLong, 1, '超长丢弃遥测计数');
+  } finally {
+    cleanupTempRoot(root);
+  }
+});
+
+test('批3-closure-5 gist 被 summary 字面包含（≥20 码点）→ 丢弃＋遥测（H7 同款防御）', async () => {
+  const root = makeTempRoot();
+  try {
+    const port = new FakePort();
+    port.response = {
+      summary: '她打开了一个网页并且仔细地阅读了其中的全部内容然后关闭了浏览器。',
+      keyPoints: [],
+      anchor_serials: [],
+      gist: '她打开了一个网页并且仔细地阅读了其中的全部内容',
+    };
+    const { log, pipeline } = makePipeline(root, port);
+    log.appendVersion(makeEvent());
+
+    pipeline.enqueue('evt-1');
+    await pipeline.processOne(0);
+
+    assert.equal(log.currentOf('evt-1').gist ?? null, null, '照抄防御命中 → 留空');
+    assert.equal(pipeline.gistStats().echo, 1, '照抄丢弃遥测计数');
+  } finally {
+    cleanupTempRoot(root);
+  }
+});
+
+test('批3-closure-6 regenerate=false（她的摘要）不覆盖既有 gist', async () => {
+  const root = makeTempRoot();
+  try {
+    const port = new FakePort();
+    port.response = {
+      summary: '模型想写的新摘要。',
+      keyPoints: [],
+      anchor_serials: [],
+      gist: '模型概要',
+    };
+    const { log, pipeline } = makePipeline(root, port);
+    log.appendVersion(
+      makeEvent({
+        summary_source: 'her',
+        summary: '她写的摘要。',
+        summary_quality: 'ready',
+        gist: '她手写概要',
+      }),
+    );
+
+    pipeline.enqueue('evt-1');
+    await pipeline.processOne(0);
+
+    const current = log.currentOf('evt-1');
+    assert.equal(current.summary, '她写的摘要。', '她的摘要不被替换');
+    assert.equal(current.gist, '她手写概要', '不覆盖既有 gist');
+  } finally {
+    cleanupTempRoot(root);
+  }
+});
+
+test('批3-closure-7 影子日志存在与否不改变摘要产出（红线 7 零运行期行为影响）', async () => {
+  const root = makeTempRoot();
+  try {
+    const response: LLMSummarizeResponse = {
+      summary: '她打开了一个网页。',
+      keyPoints: ['打开了网页'],
+      anchor_serials: [],
+      keywords: ['网页'],
+      synonyms: ['浏览页面'],
+      gist: '她打开了一个网页',
+    };
+
+    // 运行 A：stateDir 已配＋影子日志已存在。
+    const portA = new FakePort();
+    portA.response = response;
+    const runA = makePipeline(root, portA, { stateDir: root });
+    appendShadowWords(root, [
+      buildShadowWordRow({
+        event_id: 'seed',
+        event_version: 1,
+        origin: 'model-synonym',
+        word: '预置词',
+        at_ms: 0,
+        fp_model: null,
+        fp_prompt: sha256Hex(KEYWORD_PROMPT_SEGMENT),
+      }),
+    ]);
+    runA.log.appendVersion(makeEvent());
+    runA.pipeline.enqueue('evt-1');
+    await runA.pipeline.processOne(0);
+
+    // 运行 B：不配 stateDir（无影子日志）。
+    const rootB = makeTempRoot();
+    try {
+      const portB = new FakePort();
+      portB.response = response;
+      const runB = makePipeline(rootB, portB);
+      runB.log.appendVersion(makeEvent());
+      runB.pipeline.enqueue('evt-1');
+      await runB.pipeline.processOne(0);
+
+      const a = runA.log.currentOf('evt-1');
+      const b = runB.log.currentOf('evt-1');
+      const pick = (event: EventRecord) => ({
+        version: event.version,
+        summary: event.summary,
+        key_points: event.key_points,
+        anchors: event.anchors,
+        gist: event.gist ?? null,
+        summary_quality: event.summary_quality,
+        summary_source: event.summary_source,
+        summary_prompt_version: event.summary_prompt_version,
+        summary_model: event.summary_model,
+      });
+      assert.deepEqual(pick(a), pick(b), '影子日志存在与否不改变摘要产出');
+    } finally {
+      cleanupTempRoot(rootB);
+    }
+  } finally {
+    cleanupTempRoot(root);
+  }
+});
+
+test('批3-closure-8 system 提示含七字段契约与 KEYWORD_PROMPT_SEGMENT（封侧门基线）', async () => {
+  const root = makeTempRoot();
+  try {
+    const port = new FakePort();
+    const { log, pipeline } = makePipeline(root, port);
+    log.appendVersion(makeEvent());
+
+    pipeline.enqueue('evt-1');
+    await pipeline.processOne(0);
+
+    const system = port.requests[0]?.system ?? '';
+    assert.ok(system.includes('"keywords": string[]'), '七字段契约含 keywords');
+    assert.ok(system.includes('"synonyms": string[]'), '七字段契约含 synonyms');
+    assert.ok(system.includes('"gist": string'), '七字段契约含 gist');
+    assert.ok(system.includes(KEYWORD_PROMPT_SEGMENT), '三字段指令段随 system 提示下发');
   } finally {
     cleanupTempRoot(root);
   }

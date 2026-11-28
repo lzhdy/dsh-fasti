@@ -669,6 +669,8 @@ export class EventCorrector {
       // 那一圈会把没给出的字段补成 []，而这两个字段是 string | null）。
       summary_prompt_version: null,
       summary_model: null,
+      // 批 3 gist（可空字符串字段）：必须显式写 null，补位循环只服务数组类字段。
+      gist: null,
       created_by: 'her',
       created_at: input.assembledAt,
       channel: input.channel,

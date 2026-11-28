@@ -864,6 +864,8 @@ function newEventRecord(input: {
     // 溯源字段：新事件还没有摘要 → null（不能靠下面的补位循环补成 []）。
     summary_prompt_version: null,
     summary_model: null,
+    // 批 3 gist（可空字符串字段）：必须显式写 null，补位循环只服务数组类字段。
+    gist: null,
     created_by: 'system',
     created_at: input.assembledAt,
     channel: input.channel,

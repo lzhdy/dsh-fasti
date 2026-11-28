@@ -79,6 +79,7 @@ const WIRE_CONSUMERS = [
   'src/api/index.ts', // 门面：onClosureObservation 透传 + observations() 读口
   'src/adapters/dsh/mount.ts', // dsh 挂载面：onClosureObservation 回调接线（步骤3 自 plugin.ts 下沉，plugin 退化为薄胶水）
   'src/adapters/node/serve.ts', // node 挂载面：onClosureObservation / onClosureFailure 回调接线，与 dsh mount.ts 同口径
+  'src/event/shadow-word-log.ts', // 批 3 K9 影子词日志：fp_model 溯源注释引 LLMSummarizeResponse.model（有意的归属决定）
 ];
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -631,4 +632,22 @@ test('红线：禁字段名递归查 —— 嵌在数组 / 对象里同样拦得
       ),
     /pointers\[0\]\.session_id/,
   );
+});
+
+// ── 批 3：gist 可选加法字段（施工单 §2.6，拍板 6 实现方式显式修订）──────────
+
+test('批3-gist-1 write 模式识别 gist（string / null），类型不符拒收、白名单已登记', () => {
+  const ok = parseEvent({ ...makeEvent(), gist: '她打开了一个网页。' }, 'write');
+  assert.equal(ok.gist, '她打开了一个网页。');
+  const nulled = parseEvent({ ...makeEvent(), gist: null }, 'write');
+  assert.equal(nulled.gist ?? null, null, 'null 合法（gist 留空）');
+  assert.throws(() => parseEvent({ ...makeEvent(), gist: 123 }, 'write'), SchemaError);
+  assert.ok(EVENT_FIELDS.includes('gist'), 'gist 已登记进 EVENT_FIELDS（否则写入被未知字段拦下）');
+});
+
+test('批3-gist-2 read 模式透传；旧版本行（无 gist）读回 null', () => {
+  const passthrough = parseEvent({ ...makeEvent(), gist: 'X' }, 'read');
+  assert.equal(passthrough.gist, 'X');
+  const old = parseEvent({ ...makeEvent() } as unknown as Record<string, unknown>, 'read');
+  assert.equal(old.gist, null, '旧行缺 gist → 归一为 null（不报错、不伪造）');
 });

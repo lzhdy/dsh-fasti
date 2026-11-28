@@ -14,11 +14,32 @@
  */
 
 import { UnavailableError } from '../core/errors.ts';
+import { codePointLengthOf, normalizeLexicalText } from '../core/text.ts';
 import {
   AnchorSerialWireError,
   type LLMSummarizeResponse,
   type WireBoundaryCandidate,
 } from './llm-port.ts';
+
+/** keywords/synonyms 单条词形的码点上限（施工单 §2.1 指令段：每个 ≤20 字）。 */
+const WIRE_WORD_MAX_CODEPOINTS = 20;
+/** keywords/synonyms 条数上限（同上：最多 10 个）。 */
+const WIRE_WORD_MAX_ITEMS = 10;
+
+/**
+ * 三字段 fail-soft 丢弃遥测计数（批 3）。
+ *
+ * 观测面随观测面批接入；此处只留进程内计数——丢弃必须可数，不静默。
+ */
+const wireStats = { wordFieldsDropped: 0, wordItemsDropped: 0, wordItemsTruncated: 0 };
+export function summaryWireStats(): { wordFieldsDropped: number; wordItemsDropped: number; wordItemsTruncated: number } {
+  return { ...wireStats };
+}
+export function resetSummaryWireStats(): void {
+  wireStats.wordFieldsDropped = 0;
+  wireStats.wordItemsDropped = 0;
+  wireStats.wordItemsTruncated = 0;
+}
 
 /**
  * 解析模型正文为摘要结果。
@@ -45,12 +66,69 @@ export function parseSummaryPayload(raw: string): LLMSummarizeResponse {
   // v1.4 · C7：话题跳转候选是**附带输出** —— 解析失败**不抛错**，
   // 只丢候选，摘要照常落盘（失败降级表第 4 行：不写半成品）。
   const candidates = parseWireBoundaryCandidates(obj['boundary_candidates']);
+  // 批 3：keywords/synonyms/gist 是**可选附带输出**——缺失/畸形 fail-soft 丢弃，
+  // 不抛、不拖垮摘要（boundary_candidates 同款纪律）。gist 在 wire 层只收字符串，
+  // 长度与 H7 同款防御归 closure 校验链（§2.3）。
+  const keywords = parseWireWords(obj['keywords']);
+  const synonyms = parseWireWords(obj['synonyms']);
+  const gistRaw = obj['gist'];
+  const gist = typeof gistRaw === 'string' ? gistRaw : undefined;
   return {
     summary,
     keyPoints: keyPoints_stringArray(obj['key_points']),
     anchor_serials: parseAnchorSerialsField(obj['anchor_serials']),
     ...(candidates.length === 0 ? {} : { boundary_candidates: candidates }),
+    ...(keywords === undefined ? {} : { keywords }),
+    ...(synonyms === undefined ? {} : { synonyms }),
+    ...(gist === undefined ? {} : { gist }),
   };
+}
+
+/**
+ * 词形字段 fail-soft 解析（批 3 §2.2）。
+ *
+ * - 缺失 / 非数组 / **任一元素非字符串** → 整字段丢弃（返回 undefined，不抛）；
+ * - 元素逐条 trim、空串丢弃、单条 >20 码点丢弃该条、规范化（NFKC→空白折叠→ASCII 小写）
+ *   去重（保留首见词形）、上限 10 条（超出截掉并计数）；
+ * - 处理后为空 → 无字段（"没有合适内容就省略该字段"）。
+ */
+function parseWireWords(value: unknown): string[] | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(value)) {
+    wireStats.wordFieldsDropped += 1;
+    return undefined;
+  }
+  if (value.some((item) => typeof item !== 'string')) {
+    wireStats.wordFieldsDropped += 1;
+    return undefined;
+  }
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of value as string[]) {
+    const trimmed = item.trim();
+    if (trimmed === '') {
+      wireStats.wordItemsDropped += 1;
+      continue;
+    }
+    if (codePointLengthOf(trimmed) > WIRE_WORD_MAX_CODEPOINTS) {
+      wireStats.wordItemsDropped += 1;
+      continue;
+    }
+    const norm = normalizeLexicalText(trimmed);
+    if (seen.has(norm)) {
+      wireStats.wordItemsDropped += 1;
+      continue;
+    }
+    if (out.length >= WIRE_WORD_MAX_ITEMS) {
+      wireStats.wordItemsTruncated += 1;
+      continue;
+    }
+    seen.add(norm);
+    out.push(trimmed);
+  }
+  return out.length === 0 ? undefined : out;
 }
 
 /** 结构性判据：安全整数（适配器层不知道 N，1..N 范围归 closure 序号表）。 */

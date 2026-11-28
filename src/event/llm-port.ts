@@ -68,6 +68,27 @@ export interface LLMSummarizeResponse {
    *  - 解析失败则**丢弃候选、摘要照常落盘**（失败降级表第 4 行：不写半成品）。
    */
   readonly boundary_candidates?: readonly WireBoundaryCandidate[] | undefined;
+  /**
+   * 关键词（批 3 影子期前置改造）——事件原文与要点中出现过的词形，原样不改写。
+   *
+   * 可选附带输出：缺失/畸形由线协议 fail-soft 丢弃（`parseSummaryPayload`），
+   * 不拖垮摘要；每条 ≤20 码点、最多 10 个（wire 层执行）。
+   */
+  readonly keywords?: readonly string[] | undefined;
+  /**
+   * 同义扩展说法（批 3）——她可能用来问这件事、但原文没出现过的词形。
+   *
+   * 与 keywords 同为可选附带输出、同限长/限量；**不是当时真正说过的原话**
+   * （来源标记强制，解冻材料 §3.3：消费端须可知"模型同义扩展、仅用于召唤"）。
+   */
+  readonly synonyms?: readonly string[] | undefined;
+  /**
+   * 一句话概括（≤60 字，展示字段伴生，同调用顺产）——**不是检索词**。
+   *
+   * 不进影子日志/召回面/FTS，随摘要事件版本落盘（拍板 6 实现方式显式修订）。
+   * wire 层只收字符串；长度与 H7 同款防御归 closure 校验链。
+   */
+  readonly gist?: string | undefined;
 }
 
 /**

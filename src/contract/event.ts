@@ -169,6 +169,14 @@ export interface EventRecord {
    * 模型填 —— 宿主没报出来就填 null，不猜、不编。
    */
   summary_model: string | null;
+  /**
+   * 一句话概括（批 3 可选加法字段，同调用伴生的**展示字段**）——不是检索词。
+   *
+   * 不进影子日志/召回面/FTS，随摘要事件版本落盘（拍板 6 实现方式显式修订）。
+   * 缺失 / null = 未产出或校验未过（gist 留空、不占字段）；长度与 H7 同款防御归
+   * closure 校验链（Q4 裁定：不进 schema CHECK）。旧版本行（无 gist）读回为 null。
+   */
+  gist?: string | null;
 
   /**
    * 有效对话字数累计（v1.4 新增，**可空加法字段**）。
@@ -249,6 +257,7 @@ export const EVENT_FIELDS = [
   'summary_source',
   'summary_prompt_version',
   'summary_model',
+  'gist',
   'effective_chars',
   'raw_chars',
   'merged_into',
@@ -535,6 +544,11 @@ export function parseEvent(raw: unknown, mode: EventParseMode = 'read'): EventRe
   if (obj['split_into'] !== undefined) {
     record.split_into = requireStringArray(obj['split_into'], 'event.split_into');
   }
+
+  // gist（批 3 可选加法字段）：nullableString 同款——`null` 与「字段缺失」都归一为
+  // `null`（旧版本行兼容，读回 null）；只查类型（string 或 null，不设长度 CHECK——
+  // Q4 裁定：长度与 H7 同款防御归 closure 校验链）。
+  record.gist = nullableString(obj['gist'], 'event.gist');
 
   carryUnknownFields(obj, record, mode);
   return record;

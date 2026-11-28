@@ -41,7 +41,10 @@ import {
 import { SUMMARY_MAX_CHARS, summaryLengthOf } from '../contract/event.ts';
 import type { EventRecord } from '../contract/event.ts';
 import type { BoundaryCandidate } from '../contract/event.ts';
+import { codePointLengthOf } from '../core/text.ts';
+import { sha256Hex } from '../core/hash.ts';
 import type { EventLog } from '../source/event-log.ts';
+import { appendShadowWords, buildShadowWordRow } from './shadow-word-log.ts';
 import { RETRY_MAX_ATTEMPTS } from './backlog.ts';
 import type { Backlog, BacklogTask } from './backlog.ts';
 import type { ClosureFailureLedger } from './closure-failure-ledger.ts';
@@ -84,6 +87,23 @@ const OBSERVATION_BUFFER_LIMIT = FAILURE_BUFFER_LIMIT;
  * 不是决策输入；给太多既没用又稀释信号）。
  */
 const MAX_BOUNDARY_CANDIDATES = 5;
+
+/**
+ * 三字段指令段（批 3 影子期前置改造，预注册定值）——抽为导出常量供 fp_prompt 哈希：
+ * 影子行逐行落账 `sha256(KEYWORD_PROMPT_SEGMENT)`，封侧门基线一次性采集（Q-N4）。
+ */
+export const KEYWORD_PROMPT_SEGMENT = [
+  '追加输出三个可选字段（没有合适内容就省略该字段）：',
+  '- "keywords"：事件原文与要点中出现过的关键词——原样词形，不改写、不翻译、不造词；每个 ≤20 字，最多 10 个；',
+  '- "synonyms"：同义扩展说法——她可能用来问这件事、但原文没出现过的词形；每个 ≤20 字，最多 10 个；',
+  '- "gist"：用一句话（≤60 字）概括这件事（谁/做了什么/结果如何）；只输出这句话本身，不得照抄 summary 整句。',
+].join('\n');
+
+/** gist 长度硬顶（码点）——超长整体丢弃留空，绝不截断（红线 3）。 */
+const GIST_MAX_CODEPOINTS = 60;
+
+/** gist 照抄防御的最短命中长度（码点）——H7 同款（≥20 码点且被 summary 字面包含即丢）。 */
+const GIST_ECHO_MIN_CODEPOINTS = 20;
 
 /**
  * 失败后的处置 —— 三态区分（机器可判，别靠文案猜）。
@@ -186,6 +206,13 @@ export interface ClosureDeps {
    * 台账不参与 `sweepPending` 的重试判定。
    */
   readonly failureLedger?: ClosureFailureLedger;
+  /**
+   * state 目录（批 3：影子词日志落点 `state/model-word-shadow.jsonl`）。
+   *
+   * 缺省 = 不写影子日志（既有构造零行为变化）；写失败在 shadow 模块内吞错＋计数，
+   * 绝不阻闭合管线（红线 6/7）。
+   */
+  readonly stateDir?: string | undefined;
 }
 
 /** 解析后落盘前的中间结果：id 锚点 + id 候选（线协议序号已解析完毕）。 */
@@ -209,6 +236,8 @@ export class ClosurePipeline {
   private readonly observationLog: ClosureObservation[] = [];
   /** 已按「模型未配置」如实记录过的事件 id —— 同一事件不重复上报。 */
   private readonly missingModel = new Set<string>();
+  /** gist 校验链丢弃计数（批 3；遥测观测面随观测面批接入）。 */
+  private readonly gistDropStats = { tooLong: 0, echo: 0 };
 
   constructor(deps: ClosureDeps) {
     this.deps = deps;
@@ -419,6 +448,10 @@ export class ClosurePipeline {
       return true;
     }
 
+    // gist 校验链（批 3 §2.3，writeSummary 落位之前）：长度硬顶 → H7 同款照抄防御；
+    // 任一不过 → gist 留空（不落盘、不占字段）＋遥测计数，绝不截断（红线 3）。
+    const validatedGist = regenerate ? this.validateGist(response.gist, trimmedSummary) : undefined;
+
     try {
       this.writeSummary(
         latest,
@@ -428,6 +461,7 @@ export class ClosurePipeline {
         response.keyPoints,
         regenerate,
         response.model,
+        validatedGist,
       );
     } catch (error) {
       // L1 退避收编：落盘前形态闸等写回失败不再抛穿管线 —— 沿用既有 failTask
@@ -435,6 +469,9 @@ export class ClosurePipeline {
       this.failTask(task, error, nowMs);
       return true;
     }
+    // 影子词落行（批 3）：写入时点＝writeSummary 落盘成功之后；写失败在 shadow 模块内
+    // 吞错＋计数，绝不阻闭合管线（红线 6）；gist 不落影子日志（随事件版本走）。
+    this.writeShadowWords(latest, response);
     this.deps.backlog.complete(task.eventId);
     return true;
   }
@@ -685,6 +722,7 @@ export class ClosurePipeline {
     keyPoints: readonly string[],
     regenerate: boolean,
     model: string | undefined,
+    validatedGist: string | undefined,
   ): void {
     // L1 前置甲（§2.1 / §4.1）：版本追加**之前**的 ULID 形态闸 —— 先于 appendVersion
     // 落盘；形态不符整批拒绝（不写半份），绝不落盘。空数组（合法 abstain）放行。
@@ -711,9 +749,86 @@ export class ClosurePipeline {
       summary_source: regenerate ? 'llm' : 'her',
       summary_prompt_version: regenerate ? SUMMARY_PROMPT_VERSION : null,
       summary_model: regenerate ? (model ?? null) : null,
+      // gist 落位（批 3 §2.3）：regenerate=真 → 用校验通过的 gist（校验未过＝留空、不占字段）；
+      // regenerate=假（她的摘要）→ 不覆盖既有 gist（对齐 summary 落位模式）。
+      gist: regenerate ? validatedGist : current.gist ?? undefined,
       created_at: nowIso(),
     };
     this.deps.log.appendVersion(next);
+  }
+
+  /**
+   * gist 校验链（批 3 §2.3）：长度硬顶 → H7 同款照抄防御（原始形态）。
+   *
+   * 任一不过 → 返回 undefined（gist 留空、不落盘、不占字段）＋遥测计数；
+   * **绝不截断**——不产生真源不存在的词形（红线 3）。空/纯空白 gist 同样留空。
+   */
+  private validateGist(gist: string | undefined, summary: string): string | undefined {
+    if (gist === undefined) {
+      return undefined;
+    }
+    const trimmed = gist.trim();
+    if (trimmed === '') {
+      return undefined;
+    }
+    if (codePointLengthOf(trimmed) > GIST_MAX_CODEPOINTS) {
+      this.gistDropStats.tooLong += 1;
+      return undefined;
+    }
+    if (
+      codePointLengthOf(trimmed) >= GIST_ECHO_MIN_CODEPOINTS &&
+      summary.includes(trimmed)
+    ) {
+      this.gistDropStats.echo += 1;
+      return undefined;
+    }
+    return trimmed;
+  }
+
+  /** gist 校验链丢弃遥测（观测面随观测面批接入；丢弃必须可数，不静默）。 */
+  gistStats(): { tooLong: number; echo: number } {
+    return { ...this.gistDropStats };
+  }
+
+  /**
+   * 影子词落行（批 3）：keywords/synonyms 逐条落 `state/model-word-shadow.jsonl`，
+   * origin 按来源数组分流；gist 不落影子日志（随事件版本走）。写失败吞错＋计数
+   * 在 shadow 模块内（#171 纪律），绝不阻闭合管线（红线 6/7）。
+   */
+  private writeShadowWords(latest: EventRecord, response: LLMSummarizeResponse): void {
+    const dir = this.deps.stateDir;
+    if (dir === undefined) {
+      return;
+    }
+    const atMs = Date.now();
+    const fpModel = response.model ?? null;
+    const fpPrompt = sha256Hex(KEYWORD_PROMPT_SEGMENT);
+    const eventVersion = latest.version + 1;
+    const rows = [
+      ...(response.keywords ?? []).map((word) =>
+        buildShadowWordRow({
+          event_id: latest.id,
+          event_version: eventVersion,
+          origin: 'model-keyword',
+          word,
+          at_ms: atMs,
+          fp_model: fpModel,
+          fp_prompt: fpPrompt,
+        }),
+      ),
+      ...(response.synonyms ?? []).map((word) =>
+        buildShadowWordRow({
+          event_id: latest.id,
+          event_version: eventVersion,
+          origin: 'model-synonym',
+          word,
+          at_ms: atMs,
+          fp_model: fpModel,
+          fp_prompt: fpPrompt,
+        }),
+      ),
+    ];
+    appendShadowWords(dir, rows);
   }
 
   /**
@@ -889,7 +1004,7 @@ function systemPrompt(limit: number): string {
     `按实际信息量自然写，能短则短（不设字数下限，但不得超过 ${limit} 字）。`,
     '事件内有多个话题转折时，按「先做什么、后做什么」顺叙，不展开对话细节。',
     '输出前自检一次：是否说清了「谁 / 做了什么 / 结果如何」（自检即可，不要输出自检过程）。',
-    '只输出 JSON：{"summary": string, "key_points": string[], "anchor_serials": number[], "boundary_candidates": [{"kind": string, "at_pointer_serial": number, "marked_at": string}]}',
+    '只输出 JSON：{"summary": string, "key_points": string[], "anchor_serials": number[], "boundary_candidates": [{"kind": string, "at_pointer_serial": number, "marked_at": string}], "keywords": string[], "synonyms": string[], "gist": string}',
     '',
     // ── v1.4 · C7：话题跳转候选（慢路径附带输出）──
     '可选字段 boundary_candidates：若你认为事件内部出现了「话题跳转」，可标出候选。',
@@ -898,6 +1013,9 @@ function systemPrompt(limit: number): string {
     '候选是**非权威提示**，只供她复盘时参考；不要因为标了候选就改变摘要的写法或分段。',
     '候选**不含分数、不含置信度**：只给 kind / at_pointer_serial / marked_at 三个字段。',
     'kind 固定用「话题跳转」。',
+    '',
+    // ── 批 3：keywords/synonyms/gist（三字段指令段，预注册定值）──
+    KEYWORD_PROMPT_SEGMENT,
   ].join('\n');
 }
 
