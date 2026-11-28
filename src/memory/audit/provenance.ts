@@ -92,8 +92,8 @@ function ftsTraceable(card: MemoryCard, ftsText: string | undefined): boolean {
   if (ftsText === undefined) {
     return false;
   }
-  const cues = JSON.parse(card.displayCuesJson) as string[];
-  const safeAliasTerms = (JSON.parse(card.aliasesJson) as Array<{ term: string; sensitive: 0 | 1 }>)
+  const cues = JSON.parse(card.keypointWordsJson) as string[];
+  const safeAliasTerms = ([] as Array<{ term: string }> as Array<{ term: string; sensitive: 0 | 1 }>)
     .filter((alias) => alias.sensitive === 0)
     .map((alias) => alias.term);
   const allowed = new Set(emitUnits([...cues, ...safeAliasTerms].join(' ')));

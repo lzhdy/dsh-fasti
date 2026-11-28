@@ -71,29 +71,30 @@ function columnNamesOf(createSql: string): string[] {
   return names;
 }
 
-test('schema 版本从 1 起，v3 起 FTS 改 unicode61+bigram 几何（#117→v2，#124→v3）', () => {
-  // v1 = 首版；v2 = #117 外审裁定，mem_miss 增门语义分拣列；
-  // v3 = #124 bigram 卡：mem_card_fts tokenizer trigram→unicode61、cue_text 改存 bigram 单元序列。
-  assert.equal(MEMORY_SCHEMA_VERSION, 3);
+test('schema 版本从 1 起，v4 起 L4 新卡 schema v2（#117→v2，#124→v3，批 1→v4）', () => {
+  // v1 首版；v2 = #117 mem_miss 增 gate_status；v3 = #124 fts unicode61 bigram；
+  // v4 = L4 批 1：mem_card 列全换、mem_alias 移除、model_words 新增、card_schema='v2' 独立戳。
+  assert.equal(MEMORY_SCHEMA_VERSION, 4);
 });
 
 test('期望表/索引清单与方案 §3.2 一致', () => {
   assert.deepEqual([...MEMORY_EXPECTED_TABLES].sort(), [
-    'mem_alias',
     'mem_audit_item',
     'mem_audit_run',
     'mem_card',
     'mem_card_fts',
     'mem_miss',
+    'model_words',
     'schema_meta',
   ]);
   assert.deepEqual([...MEMORY_EXPECTED_INDEXES].sort(), [
-    'idx_alias_card',
     'idx_memcard_event',
     'idx_memcard_status',
     'idx_memcard_time',
     'idx_miss_hash',
     'idx_miss_time',
+    'idx_mw_card',
+    'idx_mw_origin',
   ]);
 });
 
@@ -183,7 +184,7 @@ test('M6 禁列：DDL 文本（去注释）与真实库列均无禁列词', asyn
   });
 });
 
-test('mem_card CHECK 约束真能拦截违约行', async () => {
+test('mem_card v2 CHECK 约束真能拦截违约行（status / drill_required）', async () => {
   await withTempRoot(async (root) => {
     const indexDir = path.join(root, 'projection', 'memory-index');
     const handle = openMemoryWrite({ indexDir });
@@ -193,15 +194,18 @@ test('mem_card CHECK 约束真能拦截违约行', async () => {
         const base: Record<string, unknown> = {
           card_id: 'mc_test',
           event_id: 'ev1',
+          event_version: 1,
           anchor_json: '["exp1"]',
           channel: 'dsh',
-          card_type: 'event',
-          selection: 'selected',
-          weight: 0,
-          display_cues_json: '["线索一"]',
-          aliases_json: '[]',
-          discriminator: '区别性短句',
-          entity_hint_json: null,
+          gist: null,
+          drill_required: 1,
+          keypoint_words_json: '[]',
+          entity_words_json: '[]',
+          action_phrases_json: '[]',
+          time_expressions_json: '[]',
+          her_words_json: '[]',
+          discriminator_candidates_json: '[]',
+          disambiguator: null,
           occurred_ms: 1,
           ended_ms: 2,
           valid_ms: 1,
@@ -212,7 +216,6 @@ test('mem_card CHECK 约束真能拦截违约行', async () => {
           content_hash: 'h',
           hit_count: 0,
           last_hit_ms: null,
-          schema_version: 1,
         };
         const columns = Object.keys(base);
         const insert = db.prepare(
@@ -223,24 +226,22 @@ test('mem_card CHECK 约束真能拦截违约行', async () => {
           insert.run(...columns.map((c) => row[c] as string | number | null));
         };
 
-        // 合法行可落库（随后清理，避免主键冲突）。
         attempt({});
         db.exec("DELETE FROM mem_card WHERE card_id='mc_test'");
 
-        assert.throws(() => attempt({ card_type: 'note' }), /CHECK/);
-        assert.throws(() => attempt({ selection: 'maybe' }), /CHECK/);
         assert.throws(() => attempt({ status: 'paused' }), /CHECK/);
-        assert.throws(() => attempt({ weight: 1.5 }), /CHECK/);
-        assert.throws(() => attempt({ weight: -0.1 }), /CHECK/);
-        assert.throws(() => attempt({ entity_hint_json: '["x"]' }), /CHECK/);
-        assert.throws(() => attempt({ discriminator: '字'.repeat(41) }), /CHECK/);
-        assert.throws(() => attempt({ display_cues_json: '[]' }), /CHECK/);
-        assert.throws(() => attempt({ display_cues_json: '["a","b","c","d"]' }), /CHECK/);
+        assert.throws(() => attempt({ drill_required: 2 }), /CHECK/);
+        // 旧列必须真的不存在：直接 INSERT 到旧列名应被 SQLite 拒绝。
+        assert.throws(
+          () => db.prepare('INSERT INTO mem_card(card_id, display_cues_json) VALUES (?,?)').run('mc_old', '[]'),
+          /no column|has no column/,
+        );
 
-        // 边界：40 码点 discriminator 与 3 条 cues 合法。
-        attempt({ card_id: 'mc_ok40', discriminator: '字'.repeat(40), display_cues_json: '["a","b","c"]' });
-        // 码点口径：emoji（代理对）按 1 码点计，40 个 emoji 合法。
-        attempt({ card_id: 'mc_okemoji', discriminator: '😀'.repeat(40) });
+        // 合法边界：drill_required=0 / gist 有值 / 各 JSON 数组非空 / 三种 status。
+        attempt({ card_id: 'mc_ok1', drill_required: 0, gist: '事件一句话', keypoint_words_json: '["荷花"]' });
+        for (const [i, status] of ['invalid', 'superseded'].entries()) {
+          attempt({ card_id: `mc_st_${i}`, status });
+        }
       } finally {
         db.close();
       }
@@ -310,19 +311,28 @@ test('mem_miss gate_status：CHECK 拒绝枚举外值、NOT NULL 拒绝缺值（
   });
 });
 
-test('mem_alias / mem_audit_item CHECK 约束生效', async () => {
+test('model_words / mem_audit_item CHECK 约束生效（L4 批 1）', async () => {
   await withTempRoot(async (root) => {
     const indexDir = path.join(root, 'projection', 'memory-index');
     const handle = openMemoryWrite({ indexDir });
     try {
       const db = new DatabaseSync(path.join(indexDir, 'memory-index.sqlite'));
       try {
-        const alias = db.prepare(
-          'INSERT INTO mem_alias(term_norm, card_id, source, sensitive, status, created_ms, hit_count, last_hit_ms) VALUES (?,?,?,?,?,?,?,?)',
+        const mw = db.prepare(
+          `INSERT INTO model_words(id, card_id, event_id, event_version, origin, word, word_norm,
+             word_hash, confirmed, vetoed, same_origin, source_event_version, at_ms)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         );
-        alias.run('词', 'mc1', 'miss', 0, 'active', 1, 0, null);
-        assert.throws(() => alias.run('词2', 'mc1', 'auto', 0, 'active', 1, 0, null), /CHECK/);
-        assert.throws(() => alias.run('词3', 'mc1', 'miss', 2, 'active', 1, 0, null), /CHECK/);
+        const row = (id: string, origin = 'model-keyword'): (string | number)[] => [
+          id, 'mc1', 'ev1', 1, origin, '荷花', '荷花', 'h', 0, 0, 0, 1, 1,
+        ];
+        mw.run(...row('mw1'));
+        assert.throws(() => mw.run(...row('mw2', 'hallucination')), /CHECK/);
+        assert.throws(
+          () => db.prepare('INSERT INTO model_words(id, card_id, event_id, event_version, origin, word, word_norm, word_hash, confirmed, vetoed, same_origin, source_event_version, at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)')
+            .run('mw3', 'mc1', 'ev1', 1, 'model-keyword', '荷花', '荷花', 'h', 2, 0, 0, 1, 1),
+          /CHECK/,
+        );
 
         const item = db.prepare(
           'INSERT INTO mem_audit_item(run_id, item_no, probe_type, expected_ref, returned_refs_json, passed, detail_json) VALUES (?,?,?,?,?,?,?)',
@@ -376,13 +386,12 @@ const ASSEMBLY_DIR = 'src/assembly/';
  */
 const ASSEMBLY_VALUE_ALLOWLIST: Record<string, ReadonlySet<string>> = {
   runtime: new Set(['openMemoryRuntime']),
-  gate: new Set(['applyGate', 'normalizeLexicalText']),
+  // L4 批 1：旧 gate/rank 归档，词面规范化与呈现纯函数统一迁至 lexical.ts。
+  lexical: new Set(['normalizeLexicalText', 'humanTimeLabel', 'memoryStrength']),
   serial: new Set(['buildSerialMap', 'resolveSerials', 'isSerialRefusable']),
   // #127 阶段 1.5：装配层组 Anchor、编译时间信封仅允许命名引用这两个值符号。
   'time-lexicon': new Set(['TIME_ASSET_VERSIONS']),
   'time-resolve': new Set(['resolveTimeConstraint']),
-  // #129：DTO 排序可见性字段只允许命名引用这两个纯函数（强度衰减/人话时间标签）。
-  rank: new Set(['humanTimeLabel', 'memoryStrength']),
 };
 
 /** 装配层禁止的内置模块（不得自开连接/直开文件，N1）。 */
@@ -763,14 +772,14 @@ test('WP3 投毒：assembly 动态 import() memory → 标红', async () => {
   });
 });
 
-test('WP3 投毒：assembly 从白名单模块取枚举外符号（hasAsciiWordBoundary）→ 标红', async () => {
+test('WP3 投毒：assembly 从白名单模块取枚举外符号（applyGate）→ 标红', async () => {
   await withTempRoot(async (root) => {
     const file = probeFile(
       root,
       'src/assembly/probe.ts',
-      "import { hasAsciiWordBoundary } from '../memory/gate.ts';\n",
+      "import { applyGate } from '../memory/lexical.ts';\n",
     );
-    assertAssemblyFlagged(file, 'assembly-denied-import', 'hasAsciiWordBoundary');
+    assertAssemblyFlagged(file, 'assembly-denied-import', 'applyGate');
   });
 });
 
@@ -828,7 +837,7 @@ test('WP3 合规样例：assembly 白名单值导入 + import type + node:path/c
   await withTempRoot(async (root) => {
     const text = [
       "import { openMemoryRuntime } from '../memory/runtime.ts';",
-      "import { applyGate, normalizeLexicalText } from '../memory/gate.ts';",
+      "import { normalizeLexicalText, humanTimeLabel, memoryStrength } from '../memory/lexical.ts';",
       "import { buildSerialMap, resolveSerials, isSerialRefusable } from '../memory/serial.ts';",
       "import type { GatedSearchOutcome, ExplainedRankedCard } from '../memory/types.ts';",
       "import type { RuntimeMemoryHandle, RuntimeSearchQuery } from '../memory/runtime.ts';",
@@ -848,15 +857,18 @@ test('SQL_MEM_CARD 不含任何正文/情绪/会话列（单列口径复核）',
   assert.deepEqual(names, [
     'card_id',
     'event_id',
+    'event_version',
     'anchor_json',
     'channel',
-    'card_type',
-    'selection',
-    'weight',
-    'display_cues_json',
-    'aliases_json',
-    'discriminator',
-    'entity_hint_json',
+    'gist',
+    'drill_required',
+    'keypoint_words_json',
+    'entity_words_json',
+    'action_phrases_json',
+    'time_expressions_json',
+    'her_words_json',
+    'discriminator_candidates_json',
+    'disambiguator',
     'occurred_ms',
     'ended_ms',
     'valid_ms',
@@ -867,7 +879,6 @@ test('SQL_MEM_CARD 不含任何正文/情绪/会话列（单列口径复核）',
     'content_hash',
     'hit_count',
     'last_hit_ms',
-    'schema_version',
   ]);
 });
 

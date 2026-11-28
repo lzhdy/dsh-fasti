@@ -15,7 +15,7 @@ import path from 'node:path';
 
 import { IntegrityError, NotFoundError } from '../../core/errors.ts';
 import { ensureDir, writeFileAtomic } from '../../core/fsx.ts';
-import { sha256Hex } from '../content-hash.ts';
+import { sha256Hex } from '../../core/hash.ts';
 
 export const SEAL_MANIFEST_FILE = 'seal-manifest.json';
 export const UNSEAL_LOG_FILE = 'unseal-log.jsonl';

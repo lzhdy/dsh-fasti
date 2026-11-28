@@ -10,7 +10,7 @@
 
 import { CROCKFORD_ALPHABET } from '../core/ulid.ts';
 import { isoToMs } from '../core/time.ts';
-import { sha256Hex } from './content-hash.ts';
+import { sha256Hex } from '../core/hash.ts';
 import type { DecisionRecord, MemoryCard } from './types.ts';
 
 /** ULID 布局：前 10 字符 48 bit 毫秒时间戳，后 16 字符 80 bit 随机段（与 core/ulid 对齐）。 */

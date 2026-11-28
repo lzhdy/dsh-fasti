@@ -1,5 +1,5 @@
 /**
- * 记忆层选择索引库柄 —— 方案 §4.3（唯一持库柄，读写权限分柄）。
+ * 记忆层选择索引库柄 —— L4 批 1 新卡 schema v2 适配版。
  *
  * 纪律：
  *  - 库文件以绝对路径打开，写入只允许发生在 indexDir 内；
@@ -7,9 +7,13 @@
  *  - 写柄进程内单例：同目录二次 openMemoryWrite 抛 ConflictError（§11.2）；
  *  - 构建器根本不打开 fasti.sqlite —— 本模块只认 projection/memory-index/。
  *
- * C1 范围（§9）：开库/建表/只读查询/meta stamp。
- * C2 加入：transactionApply（卡/别名事务 + FTS 同步 + 账本追加）与共享库原语。
- * search 随 C3、recordMiss 随 C4、writeAuditRun 随 C5 加入。
+ * 批 1 收敛（施工单 §2.5「store 编译面收敛到：卡 CRUD＋meta＋miss/audit/账本读口」）：
+ *  - 卡读写面改 v2 列（gist／召回面五源／鉴别面候选／event_version／drill_required）；
+ *  - `mem_alias` 移除 → `writeAliases`／`listAliasesByCard`／`addMissAlias` 随旧栈归档；
+ *  - 检索（search/searchExplained）与采用计数实时回写，属批 5/6 重造范围，本批起
+ *    **中间态不可用**：接口保留形状但显式抛 UnavailableError，绝不静默返空（拍板 6「未上线可接受」）。
+ *  - `schema_meta` 新增独立键 `card_schema='v2'`，开库校验不符拒跑（#123 P4 先例）。
+ *  - 沿用件保持行为不变：miss/prune/sentinel/retention、audit 落库、revisions/decisions/adoptions 账本。
  */
 
 import path from 'node:path';
@@ -18,19 +22,12 @@ import { DatabaseSync } from 'node:sqlite';
 import { ConflictError, IntegrityError, NotFoundError, UnavailableError } from '../core/errors.ts';
 import { ensureDir, exists } from '../core/fsx.ts';
 import { isUlid } from '../core/ulid.ts';
-import { msToIso } from '../core/time.ts';
-import { applyMissAlias } from './alias-write.ts';
-import type { ApplyMissAliasOutcome } from './alias-write.ts';
 import { buildAdoptionRecord } from './adoption.ts';
 import type { AdoptionRecord } from './adoption.ts';
 import { openAdoptionStore } from './adoption-store.ts';
-import { applyAdoption } from './adoption-write.ts';
-import type { RecordAdoptionOutcome } from './adoption-write.ts';
 import { insertAuditItem, insertAuditRun } from './audit/metrics.ts';
-import { normalizeQuery, searchCards, searchCardsExplained } from './bm25.ts';
 import { castDecision } from './decision.ts';
 import type { DecisionVersionContext } from './decision.ts';
-import { aliasFromRow, cueTextOf, syncFts } from './fts.ts';
 import { appendDecision, appendRevision, readRevisions, validateRevisionChain } from './ledger.ts';
 import { MemoryIndexStaleError } from './memory-errors.ts';
 import { insertMissRow } from './miss.ts';
@@ -40,35 +37,33 @@ import { createMissSentinel } from './miss-sentinel.ts';
 import type { MissSentinel, MissSentinelOptions, MissSentinelSnapshot } from './miss-sentinel.ts';
 import { MISS_RETENTION_TMP_POLICY } from './miss-retention.ts';
 import type { MissRetentionPolicy } from './miss-retention.ts';
-import { MEMORY_SCHEMA, MEMORY_SCHEMA_VERSION } from './schema.ts';
-import type { MemoryObservationCounts } from './observation.ts';
 import {
-  CURRENT_RULES_VERSION,
-  type AliasRow,
-  type AuditItemRecord,
-  type AuditRunRecord,
-  type CardChangeSet,
-  type DecisionRecord,
-  type ExplainedRankedCard,
-  type MemoryCard,
-  type MissObservationInput,
-  type RankedCard,
-  type RevisionRecord,
-  type SearchQuery,
-  type TruthFingerprint,
+  CARD_SCHEMA_MISMATCH,
+  CARD_SCHEMA_TAG,
+  MEMORY_SCHEMA,
+  MEMORY_SCHEMA_VERSION,
+} from './schema.ts';
+import type {
+  AliasRow,
+  AuditItemRecord,
+  AuditRunRecord,
+  CardChangeSet,
+  DecisionRecord,
+  ExplainedRankedCard,
+  MemoryCard,
+  MissObservationInput,
+  RankedCard,
+  RevisionRecord,
+  SearchQuery,
+  TruthFingerprint,
 } from './types.ts';
 
-// N1 无环抽取：别名行映射/cue_text/FTS 重建实现移入 fts.ts，此处 re-export 保持公开 API 路径稳定
-// （既有从 './store.ts' 引用 aliasFromRow/cueTextOf/syncFts 的调用方与测试零改动）。
-export { aliasFromRow, cueTextOf, syncFts };
-
-/**
- * 【仅遗留 miss 回填路径使用 · B3 收编时根治】写柄只持 indexDir、不触真源（M6 规则①），
- * 读不到事件版本；此常量仅作 miss 回填决策行的版本身份占位，不是事件版本号。
- * B3 收编接事件版本读取器后删除；drain 编排内 create-card / invalidate / add-alias
- * 三处决策一律由事件版本上下文注入，不经此占位。
- */
-const LEGACY_ONLY_MISS_ALIAS_VERSION = 1;
+/** 检索中间态不可用的统一错误（批 5 恢复；施工单 §5-5 授权如实报告，绝不静默降级）。 */
+function retrievalUnavailable(): never {
+  throw new UnavailableError(
+    `记忆检索中间态不可用：旧检索栈已于 L4 批 1 归档，两段式检索随批 5 恢复（${CARD_SCHEMA_MISMATCH} 不适用）`,
+  );
+}
 
 /** 选择索引目录（即 projection/memory-index/）。 */
 export interface StorePaths {
@@ -77,120 +72,71 @@ export interface StorePaths {
   dataRoot?: string | null;
 }
 
-/** 只读柄 —— 未来运行时只拿这个（方案 §4.3）。 */
+/** 记忆索引观测聚合计数（v2：alias 项恒 0，表已移除）。 */
+export interface MemoryObservationCounts {
+  readonly cards: number;
+  readonly activeCards: number;
+  readonly invalidCards: number;
+  readonly supersededCards: number;
+  readonly aliases: number;
+  readonly sensitiveAliases: number;
+  readonly misses: number;
+}
+
+/** 只读柄。 */
 export interface MemoryReadHandle {
   getCard(cardId: string): MemoryCard | null;
   getCardByEvent(eventId: string): MemoryCard | null;
-  /**
-   * 按真源经历 id 反查锚定它的 active 卡（#44 她回查宽通道，§5.4）：
-   * 入参须为合法 ULID；逐条 JSON.parse + 参数化查询，不拼 SQL、不依赖 SQL JSON 扩展；
-   * 只读、确定性、不产生任何文件。读柄不因此获得任何写能力。
-   */
+  /** 按真源经历 id 反查锚定它的 active 卡（#44 她回查宽通道）。 */
   getCardsByAnchor(experienceId: string): MemoryCard[];
+  /** 中间态不可用（批 5 恢复）。 */
   search(query: SearchQuery): Promise<RankedCard[]>;
-  /** 几何版本窗口校验：版本/tokenizer 不符抛 MemoryIndexStaleError（#124，检索与 drain 入口调用）。 */
+  /** 几何版本窗口校验：版本/tokenizer/card_schema 不符抛 MemoryIndexStaleError。 */
   assertGeometryCurrent(): void;
   listEffective(atMs: number): MemoryCard[];
-  /**
-   * 观测面：列出**全部状态**卡（含 invalid/superseded），确定性次序
-   * occurred_ms, card_id。供 #157 本机观测台使用，模型检索路径仍走 listEffective。
-   */
+  /** 观测面：列出全部状态卡，确定性次序 occurred_ms, card_id。 */
   listAllCards(): MemoryCard[];
-  /** 观测面：取某卡的权威别名行（mem_alias 表，而非卡内快照）。 */
+  /** 中间态：mem_alias 已移除，恒返回空数组（不静默假装有数据）。 */
   listAliasesByCard(cardId: string): AliasRow[];
-  /** 观测面：卡/别名/漏召台账聚合计数（纯 SELECT，参数化，零写）。 */
+  /** 观测面：卡/漏召台账聚合计数（纯 SELECT，参数化，零写）。 */
   observationCounts(): MemoryObservationCounts;
   /** 真值指纹与 stamp 不符抛 MemoryIndexStaleError（读操作拒绝服务）。 */
   verifyStampedFingerprint(current: TruthFingerprint): void;
-  /** 读 schema_meta 单键；缺键返回 null（只读，不建表/不写值）。 */
+  /** 读 schema_meta 单键；缺键返回 null。 */
   getMeta(key: string): string | null;
   close(): Promise<void>;
 }
 
-/**
- * 包内只读视图（第二层 v0.3 §4，N17）：在 MemoryReadHandle 之上加 explained 全集检索，
- * 仅供 memory 内部 runtime 窄柄工厂使用，**不对装配层公开**（WP3 白名单不枚举本接口与其工厂）。
- * MemoryReadHandle 公开面因此保持零增量，旧调用方零漂移。
- */
+/** 包内只读视图（N17）：不对装配层公开。 */
 export interface MemoryInternalReadHandle extends MemoryReadHandle {
-  /**
-   * 全集 explained 检索：实现固定以 limit:undefined 委托 searchCardsExplained，
-   * 不读取/透传调用方 query 对象上的任何 limit 字段（N11 防线②）。
-   */
+  /** 中间态不可用（批 5 恢复）。 */
   searchExplained(query: SearchQuery): Promise<ExplainedRankedCard[]>;
 }
 
-/**
- * 漏召回填别名窄写请求（写柄 API，#44 §5.5）。
- * term 为未规范化词：写柄在委托低层前经 bm25.normalizeQuery 规范化（N5：alias-write 不 import bm25）；
- * sensitive 由调用方显式给出（第一层不自动猜隐私）；atMs 注入，同时作别名 created_ms 与决策 at_ms。
- */
-export interface AddMissAliasRequest {
-  term: string;
-  cardId: string;
-  sensitive: 0 | 1;
-  atMs: number;
-  /**
-   * 决策版本上下文（事件版本号 + 该版本 created_at）；与 create-card/invalidate 同一处注入。
-   * 缺省走遗留 miss 回填占位口径；drain 编排路径必须显式传入事件版本上下文。
-   */
-  versionContext?: DecisionVersionContext | undefined;
-}
-
-/** 写柄打开选项（#117 哨兵注入；缺省用段一临时硬顶、无告警回调）。 */
+/** 写柄打开选项（#117 哨兵注入）。 */
 export interface OpenMemoryWriteOptions {
   readonly missSentinel?: MissSentinelOptions;
 }
 
-/**
- * 采用计数窄写请求（#130 P2）。桥接层已完成第③跳原文下钻成功确认、锚点→active 卡映射与
- * 本检索情节去重；写柄只认 cardId + 注入时钟，不接收任何查询词/指针/原文形参。
- */
+/** 采用计数窄写请求（#130 P2；批 6 重造前保留形状）。 */
 export interface RecordAnchorAdoptionRequest {
   readonly cardId: string;
   readonly atMs: number;
 }
 
-/** 写柄采用结果：成功携带账本行与新计数，拒绝透传低层受控原因码。 */
-export type RecordAnchorAdoptionHandleOutcome =
-  | (RecordAdoptionOutcome & { readonly ok: true; readonly record: AdoptionRecord })
-  | Extract<RecordAdoptionOutcome, { readonly ok: false }>;
-
-/** 写柄 —— 仅 builder 脚本可实例化（方案 §4.3）。 */
+/** 写柄 —— 仅 builder 脚本可实例化。 */
 export interface MemoryWriteHandle extends MemoryInternalReadHandle {
-  /** meta stamp：写 schema_meta.stamped_revision / truth_fingerprint（§3.4）。 */
   stampRevision(revision: RevisionRecord): void;
-  /**
-   * 事务落卡与别名（§4.3）：DB 事务（upsert + FTS 同步 + meta stamp）提交后
-   * 追加 revisions/decisions 账本。账本连续性在事务前预校验，避免半状态。
-   */
+  /** 事务落卡（v2 列）＋meta stamp，DB 提交后追加账本。 */
   transactionApply(changes: CardChangeSet, revision: RevisionRecord, decisions: DecisionRecord[]): void;
-  /** 漏召观测写入（§4.9）：委托 miss.ts 低层 insertMissRow，白名单字段、无原始查询。 */
   recordMiss(input: MissObservationInput): void;
-  /**
-   * 漏召回填别名窄写（#44 §5.5）：写柄规范化 term 后单向委托无环低层 alias-write.applyMissAlias；
-   * 仅真实新增（changed）在 DB 提交后追加一条 action='add-alias' 决策，幂等/拒绝不写账本。
-   */
-  addMissAlias(request: AddMissAliasRequest): ApplyMissAliasOutcome;
-  /**
-   * 采用计数窄写（#130 P2，I10 重裁后实时采用唯一写口）：她钻真源原文成功后由桥接层调用。
-   * 单向委托无环低层 adoption-write.applyAdoption，单事务只 UPDATE hit_count/last_hit_ms 两列；
-   * DB 提交成功后向 indexDir/adoptions.jsonl 追加同内容键账本行（只记已提交事实）。
-   * 缺卡/非 active 结构化拒绝且零账本；模式门（on/shadow/off）在上层工具桥接，写柄本身不判模式。
-   */
-  recordAnchorAdoption(request: RecordAnchorAdoptionRequest): RecordAnchorAdoptionHandleOutcome;
-  /** 审计落库（§4.10/I1-A）：单事务写 1 条 run 与其 items，委托 audit/metrics.ts 低层。 */
+  /** 审计落库：单事务写 1 条 run 与其 items。 */
   writeAuditRun(run: AuditRunRecord, items: AuditItemRecord[]): void;
-  /**
-   * 漏召观测留存维护（#117 3.2 第 1 件）：**不搭 transactionApply 的便车**。
-   * 未越界零写事务；越界时台账先行 → fsync → 独立删除事务。纯函数裁决在 miss-retention.ts。
-   */
   pruneMisses(policy: MissRetentionPolicy): MissPruneOutcome;
-  /** 哨兵快照（诊断/测试）：估算行数、阈值、是否已告警。 */
   missSentinelSnapshot(): MissSentinelSnapshot;
 }
 
-/** 库文件名（与 fasti.sqlite、l2/ 平级隔离，§3.1）。 */
+/** 库文件名（与 fasti.sqlite、l2/ 平级隔离）。 */
 export const MEMORY_INDEX_FILE = 'memory-index.sqlite';
 
 /** 进程内写柄单例表（键 = 绝对 indexDir）。 */
@@ -200,22 +146,27 @@ function dbFileOf(paths: StorePaths): string {
   return path.join(path.resolve(paths.indexDir), MEMORY_INDEX_FILE);
 }
 
-/** 行 → 轻卡（列名 snake_case → camelCase，可空列归一为 null）。 */
+/** 行 → 轻卡 v2（snake_case → camelCase，可空列归一为 null）。 */
 export function cardFromRow(raw: Record<string, unknown>): MemoryCard {
   const nullableNumber = (value: unknown): number | null =>
     value === null || value === undefined ? null : Number(value);
+  const nullableString = (value: unknown): string | null =>
+    value === null || value === undefined ? null : String(value);
   return {
     cardId: String(raw['card_id']),
     eventId: String(raw['event_id']),
+    eventVersion: Number(raw['event_version']),
     anchorJson: String(raw['anchor_json']),
     channel: String(raw['channel']),
-    cardType: String(raw['card_type']) as MemoryCard['cardType'],
-    selection: String(raw['selection']) as MemoryCard['selection'],
-    weight: Number(raw['weight']),
-    displayCuesJson: String(raw['display_cues_json']),
-    aliasesJson: String(raw['aliases_json']),
-    discriminator: String(raw['discriminator']),
-    entityHintJson: null,
+    gist: nullableString(raw['gist']),
+    drillRequired: Number(raw['drill_required']) === 0 ? 0 : 1,
+    keypointWordsJson: String(raw['keypoint_words_json']),
+    entityWordsJson: String(raw['entity_words_json']),
+    actionPhrasesJson: String(raw['action_phrases_json']),
+    timeExpressionsJson: String(raw['time_expressions_json']),
+    herWordsJson: String(raw['her_words_json']),
+    discriminatorCandidatesJson: String(raw['discriminator_candidates_json']),
+    disambiguator: nullableString(raw['disambiguator']),
     occurredMs: Number(raw['occurred_ms']),
     endedMs: Number(raw['ended_ms']),
     validMs: Number(raw['valid_ms']),
@@ -226,24 +177,24 @@ export function cardFromRow(raw: Record<string, unknown>): MemoryCard {
     contentHash: String(raw['content_hash']),
     hitCount: Number(raw['hit_count']),
     lastHitMs: nullableNumber(raw['last_hit_ms']),
-    schemaVersion: Number(raw['schema_version']),
   };
 }
-
-// aliasFromRow / cueTextOf 已 N1 抽取至 ./fts.ts（见文件顶部 re-export）。
 
 const CARD_COLUMNS = [
   'card_id',
   'event_id',
+  'event_version',
   'anchor_json',
   'channel',
-  'card_type',
-  'selection',
-  'weight',
-  'display_cues_json',
-  'aliases_json',
-  'discriminator',
-  'entity_hint_json',
+  'gist',
+  'drill_required',
+  'keypoint_words_json',
+  'entity_words_json',
+  'action_phrases_json',
+  'time_expressions_json',
+  'her_words_json',
+  'discriminator_candidates_json',
+  'disambiguator',
   'occurred_ms',
   'ended_ms',
   'valid_ms',
@@ -254,23 +205,25 @@ const CARD_COLUMNS = [
   'content_hash',
   'hit_count',
   'last_hit_ms',
-  'schema_version',
 ] as const;
 
-/** 卡 → 绑定值（顺序与 CARD_COLUMNS 一致；行哈希也按此序规范化，§4.6⑥）。 */
+/** 卡 → 绑定值（顺序与 CARD_COLUMNS 一致；行哈希也按此序规范化）。 */
 export function cardValues(card: MemoryCard): Array<string | number | null> {
   return [
     card.cardId,
     card.eventId,
+    card.eventVersion,
     card.anchorJson,
     card.channel,
-    card.cardType,
-    card.selection,
-    card.weight,
-    card.displayCuesJson,
-    card.aliasesJson,
-    card.discriminator,
-    card.entityHintJson,
+    card.gist,
+    card.drillRequired,
+    card.keypointWordsJson,
+    card.entityWordsJson,
+    card.actionPhrasesJson,
+    card.timeExpressionsJson,
+    card.herWordsJson,
+    card.discriminatorCandidatesJson,
+    card.disambiguator,
     card.occurredMs,
     card.endedMs,
     card.validMs,
@@ -281,11 +234,10 @@ export function cardValues(card: MemoryCard): Array<string | number | null> {
     card.contentHash,
     card.hitCount,
     card.lastHitMs,
-    card.schemaVersion,
   ];
 }
 
-/** upsert 轻卡（主键 card_id；调用方负责事务边界）。 */
+/** upsert 轻卡 v2（主键 card_id；调用方负责事务边界）。 */
 export function writeCards(db: DatabaseSync, cards: readonly MemoryCard[]): void {
   const updates = CARD_COLUMNS.filter((c) => c !== 'card_id')
     .map((c) => `${c} = excluded.${c}`)
@@ -298,36 +250,51 @@ export function writeCards(db: DatabaseSync, cards: readonly MemoryCard[]): void
   }
 }
 
-/** upsert 别名（主键 term_norm+card_id；调用方负责事务边界）。 */
-export function writeAliases(db: DatabaseSync, aliases: readonly AliasRow[]): void {
-  const stmt = db.prepare(
-    `INSERT INTO mem_alias(term_norm, card_id, source, sensitive, status, created_ms, hit_count, last_hit_ms)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(term_norm, card_id) DO UPDATE SET
-       source = excluded.source, sensitive = excluded.sensitive, status = excluded.status,
-       created_ms = excluded.created_ms, hit_count = excluded.hit_count, last_hit_ms = excluded.last_hit_ms`,
-  );
-  for (const alias of aliases) {
-    stmt.run(
-      alias.termNorm,
-      alias.cardId,
-      alias.source,
-      alias.sensitive,
-      alias.status,
-      alias.createdMs,
-      alias.hitCount,
-      alias.lastHitMs,
-    );
+/**
+ * FTS 索引文本（批 1 锚定注释，施工单 §2.3）：
+ *   确定性五源（要点全量／实体词／动作短语／时间说法／她的叫法）＋已转正模型词（confirmed=1）。
+ *   待确认词（confirmed=0）不进 FTS；索引文本显式排除 summary（拍-Ⅵ）。
+ * 本批只建表、不接线；写入侧拼词函数随批 5 落位。此处仅提供纯函数供红测断言口径。
+ */
+export function indexTextOf(card: MemoryCard, confirmedModelWords: readonly string[] = []): string {
+  const sources = [
+    card.keypointWordsJson,
+    card.entityWordsJson,
+    card.actionPhrasesJson,
+    card.timeExpressionsJson,
+    card.herWordsJson,
+  ];
+  const terms: string[] = [];
+  for (const json of sources) {
+    const parsed: unknown = JSON.parse(json);
+    if (Array.isArray(parsed)) {
+      for (const item of parsed) {
+        if (typeof item === 'string' && item !== '') {
+          terms.push(item);
+        }
+      }
+    }
   }
+  for (const word of confirmedModelWords) {
+    if (word !== '') {
+      terms.push(word);
+    }
+  }
+  return terms.join(' ');
 }
 
-// syncFts 已 N1 抽取至 ./fts.ts（见文件顶部 re-export）。
+/** 已转正的鉴别面候选词（预注册封存稿 §4 契约：转正词带来源标记）。 */
+export function confirmedDiscriminatorCandidates(card: MemoryCard): string[] {
+  const parsed: unknown = JSON.parse(card.discriminatorCandidatesJson);
+  if (!Array.isArray(parsed)) {
+    return [];
+  }
+  return parsed.filter((item): item is string => typeof item === 'string');
+}
 
 /**
- * meta stamp 四键（调用方负责事务边界）。
- *
- * #123 P4：第四键 `rules_version` 是"本投影由哪套派生规则产出"的唯一印章；
- * 缺它则 drain 的 `isRulesVersionMismatch` 永远拿到 null、`rebuild-required` 永不触发。
+ * meta stamp（调用方负责事务边界）。
+ * L4 批 1：新增 `card_schema` 键；旧 `rules_version` 随 rules-v1/v2/v3 退役一并移除。
  */
 export function stampMeta(
   db: DatabaseSync,
@@ -335,7 +302,6 @@ export function stampMeta(
     schema_version: number;
     stamped_revision: number;
     truth_fingerprint: string;
-    rules_version: string;
   },
 ): void {
   const upsert = db.prepare(
@@ -344,16 +310,12 @@ export function stampMeta(
   upsert.run('schema_version', String(values.schema_version));
   upsert.run('stamped_revision', String(values.stamped_revision));
   upsert.run('truth_fingerprint', values.truth_fingerprint);
-  upsert.run('rules_version', values.rules_version);
+  upsert.run('card_schema', CARD_SCHEMA_TAG);
 }
 
 /**
- * 几何版本窗口硬校验（#124 charter §3.6，全新机制）。
- *
- * 双项核对，任一不符抛 {@link MemoryIndexStaleError}（显式“须离线重建”，禁静默返空）：
- *  1. schema_meta.schema_version 戳记 === 当前代码 {@link MEMORY_SCHEMA_VERSION}；
- *  2. sqlite_master 中 mem_card_fts 的实际 DDL 声明确为 unicode61（防戳记被手工改写但几何仍旧）。
- * 纯只读、事务外、无写入；卡片读取路径（getCard/listEffective）不挂本断言，仅检索入口与 drain 挂。
+ * 几何版本窗口硬校验（#124 charter §3.6 + L4 批 1 card_schema 戳）。
+ * 三项任一不符抛 MemoryIndexStaleError。
  */
 export function assertMemoryGeometryCurrent(db: DatabaseSync, file: string): void {
   const meta = db
@@ -372,6 +334,19 @@ export function assertMemoryGeometryCurrent(db: DatabaseSync, file: string): voi
   if (ftsRow === undefined || !/tokenize\s*=\s*'unicode61'/i.test(ftsRow.sql)) {
     throw new MemoryIndexStaleError(
       `mem_card_fts 实际 tokenizer 不是 unicode61（#124 bigram 几何）：须经离线影子库整库重建后切换：${file}`,
+    );
+  }
+}
+
+/** 开库校验 `card_schema` 戳：不符即拒跑（施工单 §2.1）。 */
+export function assertCardSchemaV2(db: DatabaseSync, file: string): void {
+  const row = db
+    .prepare("SELECT value FROM schema_meta WHERE key = 'card_schema'")
+    .get() as { value: string } | undefined;
+  if (row === undefined || row.value !== CARD_SCHEMA_TAG) {
+    throw new MemoryIndexStaleError(
+      `${CARD_SCHEMA_MISMATCH}：记忆索引 card_schema 为 ${row === undefined ? '缺失' : row.value}，` +
+        `当前代码要求 ${CARD_SCHEMA_TAG}（L4 批 1 旧卡全量作废，无迁移无双格式）：${file}`,
     );
   }
 }
@@ -413,8 +388,6 @@ class ReadHandle implements MemoryReadHandle, MemoryInternalReadHandle {
     if (!isUlid(experienceId)) {
       throw new IntegrityError(`anchor 反查入参必须是合法 ULID：${experienceId}`);
     }
-    // 仅参数化查询取 active 卡（确定性次序），锚点包含判定在 JS 侧逐条 JSON.parse 纯计算，
-    // 不拼 SQL、不依赖可能缺失的 SQL JSON 扩展；只读连接上执行，不产生文件。
     const rows = this.require()
       .prepare(
         "SELECT * FROM mem_card WHERE status = 'active' ORDER BY created_ms ASC, card_id ASC",
@@ -439,19 +412,12 @@ class ReadHandle implements MemoryReadHandle, MemoryInternalReadHandle {
     return matched;
   }
 
-  async search(query: SearchQuery): Promise<RankedCard[]> {
-    this.assertGeometryCurrent();
-    return searchCards(this.require(), query);
+  async search(_query: SearchQuery): Promise<RankedCard[]> {
+    return retrievalUnavailable();
   }
 
-  async searchExplained(query: SearchQuery): Promise<ExplainedRankedCard[]> {
-    this.assertGeometryCurrent();
-    // N11 防线②：写死 limit: undefined 取全集，绝不读取 query.limit（即使上层 any 强塞也不转发）。
-    return searchCardsExplained(this.require(), {
-      text: query.text,
-      atMs: query.atMs,
-      limit: undefined,
-    });
+  async searchExplained(_query: SearchQuery): Promise<ExplainedRankedCard[]> {
+    return retrievalUnavailable();
   }
 
   assertGeometryCurrent(): void {
@@ -459,7 +425,6 @@ class ReadHandle implements MemoryReadHandle, MemoryInternalReadHandle {
   }
 
   listEffective(atMs: number): MemoryCard[] {
-    // as-of 三条件，与 edge 同构（§3.3）：valid<=T 且 (invalid 空或>T) 且 created<=T。
     const rows = this.require()
       .prepare(
         'SELECT * FROM mem_card WHERE valid_ms <= ? AND (invalid_ms IS NULL OR invalid_ms > ?) AND created_ms <= ? ORDER BY occurred_ms ASC, card_id ASC',
@@ -469,24 +434,21 @@ class ReadHandle implements MemoryReadHandle, MemoryInternalReadHandle {
   }
 
   listAllCards(): MemoryCard[] {
-    // 观测面全状态列举（含 invalid/superseded）；确定性次序，分页由上层窄柄切片。
     const rows = this.require()
       .prepare('SELECT * FROM mem_card ORDER BY occurred_ms ASC, card_id ASC')
       .all() as Array<Record<string, unknown>>;
     return rows.map(cardFromRow);
   }
 
-  listAliasesByCard(cardId: string): AliasRow[] {
-    const rows = this.require()
-      .prepare('SELECT * FROM mem_alias WHERE card_id = ? ORDER BY created_ms ASC, term_norm ASC')
-      .all(cardId) as Array<Record<string, unknown>>;
-    return rows.map(aliasFromRow);
+  listAliasesByCard(_cardId: string): AliasRow[] {
+    // mem_alias 已随批 1 移除；显式返回空数组（观测面口径），不抛错以免观测台整页崩。
+    return [];
   }
 
   observationCounts(): MemoryObservationCounts {
     const db = this.require();
-    const countOf = (sql: string, ...params: Array<string | number | bigint | null>): number => {
-      const row = db.prepare(sql).get(...params) as { n: number } | undefined;
+    const countOf = (sql: string): number => {
+      const row = db.prepare(sql).get() as { n: number } | undefined;
       return row?.n ?? 0;
     };
     const statusRows = db
@@ -498,8 +460,8 @@ class ReadHandle implements MemoryReadHandle, MemoryInternalReadHandle {
       activeCards: byStatus.get('active') ?? 0,
       invalidCards: byStatus.get('invalid') ?? 0,
       supersededCards: byStatus.get('superseded') ?? 0,
-      aliases: countOf('SELECT COUNT(*) AS n FROM mem_alias'),
-      sensitiveAliases: countOf('SELECT COUNT(*) AS n FROM mem_alias WHERE sensitive = 1'),
+      aliases: 0,
+      sensitiveAliases: 0,
       misses: countOf('SELECT COUNT(*) AS n FROM mem_miss'),
     };
   }
@@ -533,7 +495,6 @@ class ReadHandle implements MemoryReadHandle, MemoryInternalReadHandle {
 /** 写柄实现（读写打开 + 建表 + meta stamp）。 */
 class WriteHandle extends ReadHandle implements MemoryWriteHandle {
   private readonly indexDir: string;
-  /** #117 3.2 第 3 件：漏召台账行数哨兵（打开时播种，之后写入递增；每进程只告警一次）。 */
   private readonly missSentinel: MissSentinel;
 
   constructor(
@@ -548,7 +509,6 @@ class WriteHandle extends ReadHandle implements MemoryWriteHandle {
     this.missSentinel.reseed(this.countMissRows());
   }
 
-  /** 播种口径：只读 `COUNT(*)`，不扫表、不进事务。 */
   private countMissRows(): number {
     const row = this.require().prepare('SELECT COUNT(*) AS n FROM mem_miss').get() as
       | { n: number }
@@ -564,7 +524,6 @@ class WriteHandle extends ReadHandle implements MemoryWriteHandle {
         schema_version: revision.schema_version,
         stamped_revision: revision.revision,
         truth_fingerprint: revision.truth_fingerprint,
-        rules_version: CURRENT_RULES_VERSION,
       });
       db.exec('COMMIT');
     } catch (error) {
@@ -588,19 +547,10 @@ class WriteHandle extends ReadHandle implements MemoryWriteHandle {
     db.exec('BEGIN');
     try {
       writeCards(db, changes.cards);
-      writeAliases(db, changes.aliases);
-      syncFts(
-        db,
-        new Set([
-          ...changes.cards.map((card) => card.cardId),
-          ...changes.aliases.map((alias) => alias.cardId),
-        ]),
-      );
       stampMeta(db, {
         schema_version: revision.schema_version,
         stamped_revision: revision.revision,
         truth_fingerprint: revision.truth_fingerprint,
-        rules_version: CURRENT_RULES_VERSION,
       });
       db.exec('COMMIT');
     } catch (error) {
@@ -620,76 +570,11 @@ class WriteHandle extends ReadHandle implements MemoryWriteHandle {
 
   recordMiss(input: MissObservationInput): void {
     insertMissRow(this.require(), input);
-    // 仅成功落行才递增：写失败不应虚增估算值。
     this.missSentinel.onAppend();
   }
 
-  /** 哨兵快照（诊断/测试用；不暴露写能力）。 */
   missSentinelSnapshot(): MissSentinelSnapshot {
     return this.missSentinel.snapshot();
-  }
-
-  addMissAlias(request: AddMissAliasRequest): ApplyMissAliasOutcome {
-    // N5：规范化在写柄完成（store→bm25 为既有合法方向），alias-write 只收已规范化 termNorm。
-    const termNorm = normalizeQuery(request.term);
-    const outcome = applyMissAlias(this.require(), {
-      termNorm,
-      cardId: request.cardId,
-      sensitive: request.sensitive,
-      createdMs: request.atMs,
-    });
-    // 仅真实新增在 DB 事务提交成功后追加决策；幂等跳过/拒绝零账本、零半状态。reason 为受控码，不存原文。
-    if (outcome.ok && outcome.changed) {
-      const card = this.getCard(request.cardId);
-      if (card === null) {
-        throw new IntegrityError(`addMissAlias 后目标卡消失（不变量破坏）：${request.cardId}`);
-      }
-      // 决策行经 decision.ts 纯铸造：decision_id 内容派生（非随机 ulid()）。
-      // 版本上下文与 create-card/invalidate 同一处注入：优先取调用方按事件版本传入的
-      // DecisionVersionContext；遗留 miss 回填路径无事件版本读取器时，版本身份用占位常量、
-      // 时间取注入 ms（不写版本号字面量到铸造站点）。
-      const anchors = JSON.parse(card.anchorJson) as string[];
-      const versionContext: DecisionVersionContext = request.versionContext ?? {
-        version: LEGACY_ONLY_MISS_ALIAS_VERSION,
-        createdAtIso: msToIso(request.atMs),
-      };
-      const decision: DecisionRecord = castDecision({
-        eventId: card.eventId,
-        version: versionContext.version,
-        createdAtIso: versionContext.createdAtIso,
-        action: 'add-alias',
-        cardId: card.cardId,
-        anchors,
-        contentHash: outcome.contentHash,
-        structuralHash: '',
-        modelTag: CURRENT_RULES_VERSION,
-        reason: 'add-alias:miss-recheck',
-        dedupKey: `add-alias|${card.eventId}|${card.cardId}|${outcome.termNorm}`,
-      });
-      appendDecision(this.indexDir, decision);
-    }
-    return outcome;
-  }
-
-  recordAnchorAdoption(request: RecordAnchorAdoptionRequest): RecordAnchorAdoptionHandleOutcome {
-    // 无环低层权威窄写：单事务仅 hit_count/last_hit_ms 两列，active 守卫在事务内再核验。
-    const outcome = applyAdoption(this.require(), {
-      cardId: request.cardId,
-      atMs: request.atMs,
-    });
-    if (!outcome.ok) {
-      // 缺卡/非 active：不开账本、零半状态，原样透传受控原因码。
-      return outcome;
-    }
-    // DB 提交成功后才追加账本：账本只记已提交事实。contentHash 从事务内读到的卡面带出，
-    // 写柄不重新查询、不接受调用方传入。追加失败向上抛错（批6 reconcile 负责发现 DB/账本漂移）。
-    const record = buildAdoptionRecord({
-      cardId: outcome.cardId,
-      atMs: outcome.atMs,
-      contentHash: outcome.contentHash,
-    });
-    openAdoptionStore(this.indexDir).append(record);
-    return { ...outcome, record };
   }
 
   writeAuditRun(run: AuditRunRecord, items: AuditItemRecord[]): void {
@@ -713,7 +598,6 @@ class WriteHandle extends ReadHandle implements MemoryWriteHandle {
 
   pruneMisses(policy: MissRetentionPolicy): MissPruneOutcome {
     const outcome = pruneMissRows(this.require(), this.indexDir, policy);
-    // 裁剪后重校准：否则估算值会一直停在裁剪前的高位，哨兵永久闭麦。
     if (outcome.applied) {
       this.missSentinel.reseed(outcome.kept);
     }
@@ -726,10 +610,7 @@ class WriteHandle extends ReadHandle implements MemoryWriteHandle {
   }
 }
 
-/**
- * 打开只读柄。
- * 库文件不存在抛 NotFoundError，且**不创建任何文件**（只读柄零写副作用）。
- */
+/** 打开只读柄（库文件不存在抛 NotFoundError，零写副作用）。 */
 export function openMemoryRead(paths: StorePaths): MemoryReadHandle {
   const file = dbFileOf(paths);
   let db: DatabaseSync;
@@ -738,14 +619,11 @@ export function openMemoryRead(paths: StorePaths): MemoryReadHandle {
   } catch (error) {
     throw new NotFoundError(`记忆索引库不存在或不可读：${file}`, { cause: error });
   }
+  assertCardSchemaV2(db, file);
   return new ReadHandle(file, db);
 }
 
-/**
- * 包内只读视图工厂（N17）：与 openMemoryRead 同一开库纪律，返回类型收窄标注为
- * MemoryInternalReadHandle（ReadHandle 已显式 implements，无需类型断言）。
- * 仅供 memory 内 runtime 窄柄工厂调用；装配层白名单不枚举本符号，引用即红（WP3 投毒）。
- */
+/** 包内只读视图工厂（N17）。 */
 export function openMemoryInternalRead(paths: StorePaths): MemoryInternalReadHandle {
   const file = dbFileOf(paths);
   let db: DatabaseSync;
@@ -754,26 +632,18 @@ export function openMemoryInternalRead(paths: StorePaths): MemoryInternalReadHan
   } catch (error) {
     throw new NotFoundError(`记忆索引库不存在或不可读：${file}`, { cause: error });
   }
+  assertCardSchemaV2(db, file);
   return new ReadHandle(file, db);
 }
 
-/**
- * 运行期窄柄后端（第二层 v0.3 §5.2/Q3，包内类型，不对装配层公开）。
- * - writable=true：writer 为完整写柄（同时满足只读视图），窄柄五方法全开；
- * - writable=false：离线 builder 占着写单例（ConflictError），writer=null，窄柄降级只读。
- */
+/** 运行期窄柄后端（包内类型，不对装配层公开）。 */
 export interface MemoryRuntimeBackend {
   readonly writable: boolean;
   readonly reader: MemoryInternalReadHandle;
   readonly writer: MemoryWriteHandle | null;
 }
 
-/**
- * 打开运行期窄柄后端：Q3“只开不建”闸门 + 写单例冲突降级。
- * 1. 库文件不存在直接抛 NotFoundError——绝不走 openMemoryWrite 的 ensureDir 建库路径；
- * 2. 库存在才尝试写柄（CREATE TABLE IF NOT EXISTS 对既有库为幂等 no-op，不改 schema）；
- * 3. 写单例被占用（ConflictError）时回退只读连接，writable=false，由窄柄把写调用转为 UnavailableError。
- */
+/** 打开运行期窄柄后端：Q3「只开不建」闸门 + 写单例冲突降级。 */
 export function openMemoryRuntimeBackend(
   paths: StorePaths,
   options?: OpenMemoryWriteOptions,
@@ -793,11 +663,7 @@ export function openMemoryRuntimeBackend(
   }
 }
 
-/**
- * 打开写柄（仅 builder 脚本用）。
- * 建表在事务内执行 CREATE TABLE IF NOT EXISTS（重开幂等）；
- * 同目录二次打开抛 ConflictError（进程内单例，防双写，§11.2）。
- */
+/** 打开写柄（仅 builder 脚本用）：建表 + card_schema 落章 + 进程内单例。 */
 export function openMemoryWrite(paths: StorePaths, options?: OpenMemoryWriteOptions): MemoryWriteHandle {
   const indexDir = path.resolve(paths.indexDir);
   if (writeHandles.has(indexDir)) {
@@ -813,10 +679,12 @@ export function openMemoryWrite(paths: StorePaths, options?: OpenMemoryWriteOpti
     for (const statement of MEMORY_SCHEMA) {
       db.exec(statement);
     }
-    db.prepare('INSERT OR IGNORE INTO schema_meta(key, value) VALUES (?, ?)').run(
-      'schema_version',
-      String(MEMORY_SCHEMA_VERSION),
+    const upsert = db.prepare(
+      'INSERT INTO schema_meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
     );
+    upsert.run('schema_version', String(MEMORY_SCHEMA_VERSION));
+    upsert.run('card_schema', CARD_SCHEMA_TAG);
+    assertCardSchemaV2(db, file);
     db.exec('COMMIT');
   } catch (error) {
     if (db !== null) {

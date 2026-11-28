@@ -7,7 +7,8 @@
  *  - 隔离率阈值作为 gate 升 on 的硬前置输入，阈值预注册在编排层，本模块只给计数与比率。
  */
 
-import type { DrainObservation } from '../observations.ts';
+// L4 批 1：旧 observations.ts 随旧栈归档；此处只保留 computeRates 消费的最小行形状。
+interface DrainObservationLike { readonly reason_code: string }
 
 /** 分类计数：dangling=悬空、empty=合法空锚、malformed=形态缺陷、other=其余受控码值。 */
 export interface AuditCounts {
@@ -50,7 +51,7 @@ function bucketOf(reasonCode: string): keyof AuditCounts {
  * @param totalEventVersions 真源事件版本总数（分母；0 时比率为 0）
  */
 export function computeRates(
-  observations: readonly DrainObservation[],
+  observations: readonly DrainObservationLike[],
   totalEventVersions: number,
 ): AuditRates {
   const mutable: Record<keyof AuditCounts, number> = { dangling: 0, empty: 0, malformed: 0, other: 0 };

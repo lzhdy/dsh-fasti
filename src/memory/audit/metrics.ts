@@ -12,14 +12,28 @@
 import type { DatabaseSync } from 'node:sqlite';
 
 import type { AssembledWindow, AuditItemRecord, AuditRunRecord } from '../types.ts';
-import type { ConsistencyResult } from './consistency.ts';
-import type { DecoyQuestionResult } from './decoy.ts';
 import type { GoldQuestionResult } from './gold.ts';
-import type { ProvenanceResult } from './provenance.ts';
 
 // ── 随机源 / bootstrap（I8）────────────────────────────────────────────────
 
 /** 确定性随机源（mulberry32 实例，返回 [0,1)）。 */
+// L4 批 1：旧 consistency.ts / shadow-read.ts 随旧栈归档；decoy.ts / provenance.ts 仍保留。
+// 此处仅声明 aggregateMetrics 所需的最小结果形状（字段与旧契约逐字一致），避免把
+// 评测结果类型反向绑回旧几何模块；行为不变（r2/r3/provenanceSuccess 计算口径原样）。
+interface ConsistencyResultLike {
+  status: 'n-a' | 'evaluated';
+  reason?: string;
+  pairs: number;
+  consistent?: number;
+}
+interface DecoyQuestionResultLike {
+  correct: boolean;
+  highRiskError: boolean;
+}
+interface ProvenanceResultLike {
+  results: readonly { ok: boolean }[];
+}
+
 export type Rng = () => number;
 
 /** 具名常量种子（观测初值，写入 notesJson.rngSeed；harness 校准后凭数据修订）。 */
@@ -208,9 +222,9 @@ export interface AggregateInput {
   gold: readonly GoldQuestionResult[];
   goldK1: readonly GoldQuestionResult[];
   goldK5: readonly GoldQuestionResult[];
-  decoy: readonly DecoyQuestionResult[];
-  consistency: ConsistencyResult;
-  provenance: ProvenanceResult;
+  decoy: readonly DecoyQuestionResultLike[];
+  consistency: ConsistencyResultLike;
+  provenance: ProvenanceResultLike;
   windows: readonly AssembledWindow[];
   p95Ms: number;
   roi: { writeCostMinutes: number; simulatedHits: number; cards: number };

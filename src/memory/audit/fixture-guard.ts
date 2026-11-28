@@ -15,8 +15,8 @@
  */
 
 import { IntegrityError } from '../../core/errors.ts';
-import { sha256Hex } from '../content-hash.ts';
-import { normalizeLexicalText } from '../gate.ts';
+import { sha256Hex } from '../../core/hash.ts';
+import { normalizeLexicalText } from '../lexical.ts';
 import type { ConstructionLayer, GoldL0Item } from './fixtures.ts';
 
 /** 守卫所需的目标卡词面（由调用方从只读柄投影，避免本模块 import store）。 */

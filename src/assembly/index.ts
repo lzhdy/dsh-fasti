@@ -15,8 +15,9 @@
  * 句柄生命周期（打开/关闭/effect 绑定）属 WP4 宿主协议，不在本模块自开。
  */
 
-import { applyGate, normalizeLexicalText } from '../memory/gate.ts';
+import { normalizeLexicalText } from '../memory/lexical.ts';
 import { TIME_ASSET_VERSIONS } from '../memory/time-lexicon.ts';
+import { UnavailableError } from '../core/errors.ts';
 import { resolveTimeConstraint } from '../memory/time-resolve.ts';
 import type { GatedSearchOutcome, TimeAnchor } from '../memory/types.ts';
 import type { RuntimeMemoryHandle, RuntimeSearchQuery } from '../memory/runtime.ts';
@@ -80,10 +81,16 @@ export async function runGatedSearch(
   query: RuntimeSearchQuery,
   limit?: number,
 ): Promise<GatedSearchOutcome> {
-  const qNorm = normalizeLexicalText(query.text);
-  const candidates = await handle.searchExplained(query);
-  // #127 时间约束编译：同进程纯函数，Anchor 只由注入的 atMs 组装，不读系统时钟。
-  // CURRENT 仍 rules-v1 时 applyGate 分派 V1 会忽略本信封（T7 零漂移）；切 v2 后时间槽即生效。
-  const timeConstraint = resolveTimeConstraint(query.text, buildTimeAnchor(query.atMs));
-  return applyGate({ qNorm, candidates, atMs: query.atMs, limit: normalizeGatedSearchLimit(limit), timeConstraint });
+  // L4 批 1 中间态：旧门（gate.ts / rules-v1~v3）已随旧检索栈归档，两段式检索与
+  // 布尔门随批 5 重造。此处**显式抛 UnavailableError**，绝不静默返空伪装成「没有结果」——
+  // 施工单 §5-5 授权检索功能中间态不可用，完工报告须如实写明。
+  // 保留 normalizeGatedSearchLimit 纯函数与 MAX_GATED_SEARCH_LIMIT 常量（装配边界纪律，
+  // 批 5 恢复时直接复用）；入参形状不变，避免 L6 适配器与工具桥编译面破裂。
+  void handle;
+  void query;
+  void limit;
+  await Promise.resolve();
+  throw new UnavailableError(
+    '记忆门控检索中间态不可用：旧检索栈已随 L4 批 1 归档，两段式布尔门随批 5 恢复（施工单 §5-5）',
+  );
 }

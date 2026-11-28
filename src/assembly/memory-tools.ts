@@ -19,8 +19,8 @@
  */
 
 import { UnavailableError } from '../core/errors.ts';
-import { normalizeLexicalText } from '../memory/gate.ts';
-import { humanTimeLabel, memoryStrength } from '../memory/rank.ts';
+import { normalizeLexicalText } from '../memory/lexical.ts';
+import { humanTimeLabel, memoryStrength } from '../memory/lexical.ts';
 import { resolveSerials } from '../memory/serial.ts';
 import { runGatedSearch } from './index.ts';
 import type {
@@ -66,12 +66,12 @@ export interface GatedCardView {
   readonly cardId: string;
   readonly serial: number;
   readonly anchorIds: readonly string[];
-  readonly displayCues: readonly string[];
+  /** v2 召回面：要点全量（旧 display_cues 1..3 废弃）。 */
+  readonly keypointWords: readonly string[];
   readonly gateReasons: readonly string[];
   // #129 排序可见性字段：让她看得见"这条凭什么排这"，对抗位置偏见（N14 安全字段白名单）。
   readonly occurredMs: number;
   readonly timeLabel: string;
-  readonly weight: number;
   readonly strength: number;
   readonly hitCount: number;
   /**
@@ -164,11 +164,10 @@ function toGateView(outcome: GatedSearchOutcome, atMs: number): GatedSearchView 
     cardId: gated.card.cardId,
     serial: serialOf.get(gated.card.cardId) ?? 0,
     anchorIds: parseStringArray(gated.card.anchorJson),
-    displayCues: parseStringArray(gated.card.displayCuesJson),
+    keypointWords: parseStringArray(gated.card.keypointWordsJson),
     gateReasons: [...gated.gateReasons],
     occurredMs: gated.card.occurredMs,
     timeLabel: humanTimeLabel(gated.card.occurredMs, atMs),
-    weight: gated.card.weight,
     strength: memoryStrength(gated.card, atMs),
     hitCount: gated.card.hitCount,
     // v1 冻结路径 gated.slot 恒 undefined：原样透传缺省，不代盖 ranked（零漂移，见 G5-4）。

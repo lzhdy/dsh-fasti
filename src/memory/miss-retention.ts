@@ -14,7 +14,7 @@
  */
 
 import { IntegrityError } from '../core/errors.ts';
-import { sha256Hex } from './content-hash.ts';
+import { sha256Hex } from '../core/hash.ts';
 
 /** 台账里登记的裁剪行最小形状：其余列原样透传，不参与语义。 */
 export interface MissRetentionRow {

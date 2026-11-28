@@ -14,11 +14,12 @@
  */
 
 import { ChannelBoundaryError, NotFoundError, SchemaError, UnavailableError } from '../core/errors.ts';
-import type { MemoryObservationCounts, ObservationCardView } from '../memory/observation.ts';
+import type { MemoryObservationCounts } from '../memory/store.ts';
+import type { ObservationCardView } from '../memory/runtime.ts';
 import { openMemoryRuntime } from '../memory/runtime.ts';
 import type { RuntimeMemoryHandle } from '../memory/runtime.ts';
 import { isSerialRefusable } from '../memory/serial.ts';
-import type { ShadowObservationInput } from '../memory/shadow-write.ts';
+import type { ShadowObservationInput } from '../memory/runtime.ts';
 import type { GateReasonCode, MemoryCard } from '../memory/types.ts';
 import { createMemoryTools, observeShadowOnce } from './memory-tools.ts';
 import type { SourceLookupPort } from './source-lookup.ts';
@@ -97,10 +98,12 @@ export interface AssembledMemoryRuntime {
 export interface HostCardView {
   readonly cardId: string;
   readonly anchorIds: string[];
-  readonly displayCues: string[];
+  /** v2 召回面：要点全量（旧 display_cues 1..3 废弃）。 */
+  readonly keypointWords: string[];
   readonly channel: string;
-  readonly cardType: MemoryCard['cardType'];
-  readonly discriminator: string;
+  readonly gist: string | null;
+  readonly drillRequired: 0 | 1;
+  readonly disambiguator: string | null;
 }
 
 /** 把 JSON 字符串数组安全解析为 string[]；非数组/非字符串元素一律剔除。 */
@@ -122,10 +125,11 @@ export function projectCardForHost(card: MemoryCard): HostCardView {
   return {
     cardId: card.cardId,
     anchorIds: toStringArray(card.anchorJson),
-    displayCues: toStringArray(card.displayCuesJson),
+    keypointWords: toStringArray(card.keypointWordsJson),
     channel: card.channel,
-    cardType: card.cardType,
-    discriminator: card.discriminator,
+    gist: card.gist,
+    drillRequired: card.drillRequired,
+    disambiguator: card.disambiguator,
   };
 }
 

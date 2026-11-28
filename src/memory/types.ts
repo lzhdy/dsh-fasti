@@ -13,38 +13,45 @@ export type CardType = 'event';
 export type ProbeType = 'gold' | 'decoy' | 'consistency' | 'provenance';
 
 /**
- * 当前投影规则版本（决策行 model_tag / schema_meta.rules_version 比对口径）。
- * 投影盖过期版本戳 → drain 判 rebuild-required，零写入（§2.5 R-18）。
+ * L4 批 1：旧 `CURRENT_RULES_VERSION='rules-v1'` 随 rules-v1/v2/v3 几何退役删除
+ * （全仓零消费者）。卡几何改由 schema.ts 的独立键 `card_schema='v2'` 与
+ * `MEMORY_SCHEMA_VERSION=4` 双重校验；新栈规则版本随批 2 派生层立项时另立。
  */
-export const CURRENT_RULES_VERSION = 'rules-v1';
 
 /**
- * 轻卡行 —— 零正文（方案 §3.2 mem_card）。
+ * 轻卡行 v2 —— 零正文（L4 批 1 新卡 schema，底稿 v2.0 §2.1）。
  *
  * anchor_json 是权威锚点（真源经历 id 列表的 JSON 字符串数组）；
- * event_id 仅作解析缓存（D.3）。任何文本列不得含事件摘要/正文/情绪/会话字段。
+ * event_id 仅作解析缓存。任何文本列不得含事件摘要/正文/情绪/会话字段；
+ * gist 是唯一单句展示字段（≤60 码点硬顶在批 3 校验链）。
+ *
+ * 移除旧列：weight／displayCuesJson／aliasesJson／discriminator／entityHintJson／
+ * cardType／selection／schemaVersion。召回面五源与鉴别面候选均为 JSON 数组。
  */
 export interface MemoryCard {
-  /** 确定性派生 id：'mc_'+sha256(规范化串).slice(0,32)（§4.6）。 */
+  /** 确定性派生 id：'mc_'+sha256(规范化串).slice(0,32)（公式沿袭）。 */
   cardId: string;
   /** 解析缓存：事件 UID（真锚点看 anchorJson）。 */
   eventId: string;
+  /** 来源事件版本（预注册 §3.3 版本绑定作废用）。 */
+  eventVersion: number;
   /** JSON 字符串数组：event.anchors 快照（真源经历 id 列表），权威锚点。 */
   anchorJson: string;
   channel: string;
-  cardType: CardType;
-  /** v1 仅 selected；预留 excluded 不建流程。 */
-  selection: 'selected' | 'excluded';
-  /** 观测列，初值中性 0；取值 [0,1]。 */
-  weight: number;
-  /** JSON 数组：1..3 个规范化短线索。 */
-  displayCuesJson: string;
-  /** JSON 数组 [{term, source, sensitive}]，与 mem_alias 同源快照。 */
-  aliasesJson: string;
-  /** 消歧短句，码点长度 <=40，只写区别性信息不写叙事。 */
-  discriminator: string;
-  /** v1 恒 NULL；实体倒排演进项预留，不允许填值。 */
-  entityHintJson: null;
+  /** 事件一句话（≤60 码点）；未产出为 null。 */
+  gist: string | null;
+  /** #153 结构标志：必须下钻（1=须下钻）。 */
+  drillRequired: 0 | 1;
+  /** 要点词全量（旧"前 3"废弃）。 */
+  keypointWordsJson: string;
+  entityWordsJson: string;
+  actionPhrasesJson: string;
+  timeExpressionsJson: string;
+  herWordsJson: string;
+  /** 鉴别面候选标记位（转正词；预注册封存稿 §4 契约）。 */
+  discriminatorCandidatesJson: string;
+  /** 消歧句（结构化，可空）。 */
+  disambiguator: string | null;
   /** 事件 time_range 起点（ms）。 */
   occurredMs: number;
   /** 事件 time_range 终点（ms）。 */
@@ -64,10 +71,15 @@ export interface MemoryCard {
   hitCount: number;
   /** 最近命中时刻（ms），NULL=从未命中。 */
   lastHitMs: number | null;
-  schemaVersion: number;
 }
 
-/** 别名词表行（方案 §3.2 mem_alias）。 */
+/**
+ * 别名词表行 —— **历史契约类型**（L4 批 1 后无对应表）。
+ *
+ * 旧 mem_alias 表随批 1 移除（被 her_words_json／model_words 取代）；本类型仅为
+ * 保留件（audit/metrics、旧账本回放）编译期的形状引用保留，运行期不再落任何别名行。
+ * 新窄写面 #120 二期在批 6 重造，届时以新契约替换。
+ */
 export interface AliasRow {
   /** 规范化词（小写/全半角/空白折叠），不存原始问句。 */
   termNorm: string;

@@ -10,7 +10,7 @@
  * 「DRM 诱饵」只测选择与判别，不生成任何用户可见文本（§6.3）。
  */
 
-import { normalizeQuery } from '../bm25.ts';
+import { normalizeQuery } from '../lexical.ts';
 import type { MemoryCard } from '../types.ts';
 import type { DecoyItem } from './fixtures.ts';
 import type { SearchFn } from './gold.ts';
@@ -33,14 +33,14 @@ export interface DecoyQuestionResult {
 /** 卡的检索词集合：规范化 cue + 规范化 alias term（空词剔除），统一 Jaccard 口径。 */
 export function cardTermSet(card: MemoryCard): Set<string> {
   const terms = new Set<string>();
-  const cues = JSON.parse(card.displayCuesJson) as string[];
+  const cues = JSON.parse(card.keypointWordsJson) as string[];
   for (const cue of cues) {
     const norm = normalizeQuery(cue);
     if (norm !== '') {
       terms.add(norm);
     }
   }
-  const aliases = JSON.parse(card.aliasesJson) as Array<{ term: string }>;
+  const aliases = [] as Array<{ term: string }> as Array<{ term: string }>;
   for (const alias of aliases) {
     const norm = normalizeQuery(alias.term);
     if (norm !== '') {

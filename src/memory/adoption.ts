@@ -17,7 +17,7 @@
  */
 
 import { SchemaError } from '../core/errors.ts';
-import { sha256Hex } from './content-hash.ts';
+import { sha256Hex } from '../core/hash.ts';
 
 /** 采用账本行（投影内 append-only 文件一行，snake_case 与既有账本口径一致）。 */
 export interface AdoptionRecord {
