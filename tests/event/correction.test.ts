@@ -1176,3 +1176,65 @@ test('#36 closeAndReopen：前提不满足即拒绝且零写入（先全量校�
     }
   }
 });
+
+// ── 批 3 追加（2026-11-29）：gist 跟随 summary_source（主控批后裁定）──────────
+// 语义定值（版本行 × summary_source × gist）：'her' → null（她的版本不容模型伴生句，
+// 卡面回退 key_points 首条）；'llm' → 该调用顺产值；null（pending）→ null。
+// 旧版本行 gist 原样留痕（append-only 永不改旧行）。
+
+test('批3追加 · 她改写摘要 → 新版本行 gist=null（her 版本不容模型伴生句）', () => {
+  const h = makeHarness();
+  try {
+    h.seed({ summary_source: 'llm', gist: '模型旧伴生句' });
+    const rewritten = h.corrector.rewriteSummary({ eventId: 'evt-a', summary: '她写的摘要' });
+    assert.equal(rewritten.summary, '她写的摘要');
+    assert.equal(rewritten.summary_source, 'her');
+    assert.equal(rewritten.gist, null, "summary_source='her' 的版本行 gist 恒 null");
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('批3追加 · 旧版本行 gist 留痕（append-only 永不改旧行）', () => {
+  const h = makeHarness();
+  try {
+    h.seed({ summary_source: 'llm', gist: '模型旧伴生句' });
+    h.corrector.rewriteSummary({ eventId: 'evt-a', summary: '她写的摘要' });
+    const versions = h.log.versionsOf('evt-a');
+    assert.equal(versions.length, 2);
+    assert.equal(versions[0]?.gist, '模型旧伴生句', '旧版本行 gist 必须原样留痕');
+    assert.equal(versions[1]?.gist, null);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('批3追加 · reviseBoundary（her 摘要保留行）→ 新版本行 gist=null（语义表同口径）', () => {
+  const h = makeHarness();
+  try {
+    h.seed({
+      pointers: [pointer('r1'), pointer('r2')],
+      summary_source: 'her',
+      summary: '她写的摘要',
+      gist: '模型旧伴生句',
+    });
+    const revised = h.corrector.reviseBoundary({ eventId: 'evt-a', removePointerIds: ['r2'] }).event;
+    assert.equal(revised.summary_source, 'her', '她的摘要保留');
+    assert.equal(revised.gist, null, "summary_source='her' 的版本行 gist 恒 null");
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('批3追加 · reviseBoundary（非 her → pending 行）→ 新版本行 gist=null（语义表同口径）', () => {
+  const h = makeHarness();
+  try {
+    h.seed({ pointers: [pointer('r1'), pointer('r2')], summary_source: 'llm', gist: '模型旧伴生句' });
+    const revised = h.corrector.reviseBoundary({ eventId: 'evt-a', removePointerIds: ['r2'] }).event;
+    assert.equal(revised.summary, null);
+    assert.equal(revised.summary_source, null);
+    assert.equal(revised.gist, null, 'pending 行 gist 恒 null（同调用未发生）');
+  } finally {
+    h.cleanup();
+  }
+});

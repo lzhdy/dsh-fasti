@@ -451,6 +451,9 @@ export class EventCorrector {
       // 留着会让后来人以为「这条 pending 摘要是 v1 提示词产物」。
       summary_prompt_version: null,
       summary_model: null,
+      // 批 3 追加（gist 跟随 summary_source，批后裁定 2026-11-29）：her 行与 pending 行
+      // 均不容模型伴生句（宁空勿错；卡面回退 key_points 首条）→ 新版本行 gist 恒 null。
+      gist: null,
       // 关键点也是按旧边界生成的 → 一并作废（她保留的是摘要，不是模型的关键点）。
       key_points: [],
       created_by: 'her',
@@ -594,6 +597,9 @@ export class EventCorrector {
       // 否则“v1 提示词生成的”这个描述会盖到她手写的文字上（说谎）。
       summary_prompt_version: null,
       summary_model: null,
+      // 批 3 追加（gist 跟随 summary_source，批后裁定 2026-11-29）：她的版本不容模型
+      // 伴生句 → 'her' 行 gist 恒 null；旧版本行 gist 原样留痕（append-only 不改旧行）。
+      gist: null,
       created_by: 'her',
       created_at: msToIso(this.now()),
     };
