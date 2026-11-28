@@ -185,6 +185,100 @@ export function isClusterGateConclusive(clusterCount: number): boolean {
   return clusterCount >= MIN_GATE_CLUSTERS;
 }
 
+// ── L4 新考纲：零错上界与配对簇 bootstrap（轨道 3 施工单 §2.3）──────────────
+
+/** 配对簇 bootstrap 重采样次数（Δ正确召回 CI；预注册定值，禁 Math.random——种子注入）。 */
+export const PAIRED_CLUSTER_BOOTSTRAP_RESAMPLES = 2000;
+
+/**
+ * 零错置信上界（rule of three 按簇）：观测 0 例违规时，真实违规率的 95% 置信上界 ≈ 3/N_eff。
+ * N_eff＝独立事件簇数（不是探针题数——同簇多题不独立，用简单 3/N 会虚报精度）。
+ * 零簇返回 N/A（不填 0、不参与达标判定）。
+ */
+export function zeroViolationUpperBound(clusterCount: number): number | NaEstimate {
+  if (!Number.isInteger(clusterCount) || clusterCount <= 0) {
+    return { status: 'n-a', reason: 'no-cluster' };
+  }
+  return 3 / clusterCount;
+}
+
+/** Δ 配对簇比率估计形状：在 RatioEstimate 上附带簇数与实际重采样次数。 */
+export interface PairedClusterDeltaEstimate extends RatioEstimate {
+  readonly clusterCount: number;
+  readonly resamples: number;
+}
+
+/**
+ * Δ正确召回 CI＝配对簇 bootstrap（消融两臂差值，如"模型词开 − 关"）：
+ *  1. 两臂必须是**同一批簇**的两次测量（簇集合不一致 fail-loud——配对设计不允许多缺一臂）；
+ *  2. 每轮有放回抽取 K 个簇（K＝簇数），同一轮抽签两臂共用（同簇捆绑重采样，保配对性）；
+ *  3. 对每轮两臂池化命中率之差取经验分布的 2.5%/97.5% 分位。
+ * 点估计＝两臂全样本池化命中率之差（A−B）；空样本返回零值（N/A 由聚合层判定）。
+ */
+export function pairedClusterDeltaEstimate(
+  armA: readonly ClusterObservation[],
+  armB: readonly ClusterObservation[],
+  rng: Rng,
+  resamples: number = PAIRED_CLUSTER_BOOTSTRAP_RESAMPLES,
+): PairedClusterDeltaEstimate {
+  if (armA.length === 0 && armB.length === 0) {
+    return { point: 0, ciLower: 0, ciUpper: 0, n: 0, clusterCount: 0, resamples };
+  }
+  const groupBy = (observations: readonly ClusterObservation[]): Map<string, number[]> => {
+    const groups = new Map<string, number[]>();
+    for (const observation of observations) {
+      const bucket = groups.get(observation.clusterId);
+      if (bucket === undefined) {
+        groups.set(observation.clusterId, [observation.outcome]);
+      } else {
+        bucket.push(observation.outcome);
+      }
+    }
+    return groups;
+  };
+  const groupsA = groupBy(armA);
+  const groupsB = groupBy(armB);
+  const idsA = [...groupsA.keys()].sort();
+  const idsB = [...groupsB.keys()].sort();
+  if (idsA.length !== idsB.length || idsA.some((id, index) => idsB[index] !== id)) {
+    throw new Error('配对簇 bootstrap 两臂簇集合不一致（须同一批簇的两次测量，不得多缺一臂）');
+  }
+  const pooledMean = (observations: readonly ClusterObservation[]): number =>
+    observations.reduce<number>((sum, observation) => sum + observation.outcome, 0) / observations.length;
+  const point = pooledMean(armA) - pooledMean(armB);
+
+  const clusterCount = idsA.length;
+  const deltas: number[] = [];
+  for (let b = 0; b < resamples; b += 1) {
+    let sumA = 0;
+    let nA = 0;
+    let sumB = 0;
+    let nB = 0;
+    for (let draw = 0; draw < clusterCount; draw += 1) {
+      // 同一次抽签索引两臂共用——同簇捆绑重采样。
+      const pickedId = idsA[Math.floor(rng() * clusterCount)]!;
+      for (const outcome of groupsA.get(pickedId)!) {
+        sumA += outcome;
+        nA += 1;
+      }
+      for (const outcome of groupsB.get(pickedId)!) {
+        sumB += outcome;
+        nB += 1;
+      }
+    }
+    deltas.push((nA === 0 ? 0 : sumA / nA) - (nB === 0 ? 0 : sumB / nB));
+  }
+  deltas.sort((x, y) => x - y);
+  return {
+    point,
+    ciLower: percentileOf(deltas, 0.025),
+    ciUpper: percentileOf(deltas, 0.975),
+    n: armA.length + armB.length,
+    clusterCount,
+    resamples,
+  };
+}
+
 // ── 指标聚合（I9，§2.3 四组）──────────────────────────────────────────────
 
 export interface MetricsJson {
