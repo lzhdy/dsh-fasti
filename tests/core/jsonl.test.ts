@@ -10,7 +10,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { test } from 'node:test';
+import { mock, test } from 'node:test';
 
 import { appendJsonl, appendTornTailStats, readJsonlFile, resetAppendTornTailStats } from '../../src/core/jsonl.ts';
 import { FileClosureFailureLedger, readClosureFailures } from '../../src/event/closure-failure-ledger.ts';
@@ -182,23 +182,41 @@ test('C12-补1-8 隔离保全拷贝失败不阻主链：照样切除＋遥测计
   try {
     const file = path.join(root, 'a.jsonl');
     fs.writeFileSync(file, `${ROW_A}\n${TORN}`, 'utf8');
-    // 目录只读 → 旁路文件无法创建（EACCES），但截断/追加只依赖文件写权限。
-    fs.chmodSync(root, 0o555);
-
-    assert.doesNotThrow(() => appendJsonl(file, JSON.parse(ROW_B)), '拷贝失败不得阻断追加主链');
-
-    fs.chmodSync(root, 0o755);
-    const rows = readJsonlFile<{ id: string }>(file);
-    assert.deepEqual(
-      rows.map((row) => row.id),
-      ['a', 'b'],
-      '拷贝失败仍须切除残行，追加照常落干净边界',
+    // 失败注入（路径过滤）：拦截 fs.writeFileSync，仅对 `.torn` 旁路目标抛错——
+    // appendFileSync 内部（node:fs lib/fs.js）也路由到 writeFileSync（'a' flag），
+    // 不过滤会把主行追加一起拦掉；目录 chmod 只读在 Windows 上不阻止建文件，注入不可靠。
+    const realWriteFileSync = fs.writeFileSync;
+    // 参数补类型注解（ZCode 补丁原样无注解，tsc noImplicitAny 报 TS7006——本行为推送前 typecheck 修复，语义零改动）。
+    const intercept = mock.method(
+      fs,
+      'writeFileSync',
+      ((target: fs.PathOrFileDescriptor, data: string | Uint8Array, ...rest: unknown[]) => {
+        if (String(target).endsWith('.torn')) {
+          throw Object.assign(new Error('EACCES-sim（测试注入：旁路证据文件写失败）'), { code: 'EACCES' });
+        }
+        return (realWriteFileSync as (t: fs.PathOrFileDescriptor, d: string | Uint8Array, ...r: unknown[]) => void)(
+          target,
+          data,
+          ...rest,
+        );
+      }) as typeof fs.writeFileSync,
     );
-    const stats = appendTornTailStats();
-    assert.equal(stats.quarantineCopyFailed, 1, '拷贝失败必须遥测计数');
-    assert.equal(stats.tornTailHandled, 1, '残行处置照常计数');
+    try {
+      assert.doesNotThrow(() => appendJsonl(file, JSON.parse(ROW_B)), '拷贝失败不得阻断追加主链');
+
+      const rows = readJsonlFile<{ id: string }>(file);
+      assert.deepEqual(
+        rows.map((row) => row.id),
+        ['a', 'b'],
+        '拷贝失败仍须切除残行，追加照常落干净边界',
+      );
+      const stats = appendTornTailStats();
+      assert.equal(stats.quarantineCopyFailed, 1, '拷贝失败必须遥测计数');
+      assert.equal(stats.tornTailHandled, 1, '残行处置照常计数');
+    } finally {
+      intercept.mock.restore();
+    }
   } finally {
-    fs.chmodSync(root, 0o755);
     resetAppendTornTailStats();
     cleanupTempRoot(root);
   }
