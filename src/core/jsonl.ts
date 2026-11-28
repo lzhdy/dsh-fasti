@@ -22,9 +22,10 @@ export function toJsonLine(value: unknown): string {
 /** JSONL 读取选项。 */
 export interface JsonlReadOptions {
   /**
-   * 尾行容忍模式（R-12 / §3.6 V-08 torn-read）：仅**最后一行** parse 失败视为截断不可见
-   * （不消费、不推进，物理残行保留待下一轮重读）；中间行坏仍抛 `CorruptedError` 硬失败。
-   * 默认严格模式：任何坏行（含末行）都抛错，绝不静默容忍。
+   * 尾行容忍模式（R-12 / §3.6 V-08 torn-read；C12-补拍① 谓词细化）：仅**最后一行** parse 失败
+   * **且文本不以换行收尾**（tornTail = !text.endsWith('\n')，即物理上没写完的真残行）才视为截断不可见
+   * （不消费、不推进，物理残行保留待下一轮重读）；末行带换行收尾＝写全的坏行，照抛；
+   * 中间行坏仍抛 `CorruptedError` 硬失败。默认严格模式：任何坏行（含末行）都抛错，绝不静默容忍。
    */
   readonly tolerant?: boolean;
 }
@@ -53,7 +54,10 @@ export function parseJsonl<T>(text: string, source: string, options?: JsonlReadO
     try {
       out.push(JSON.parse(raw) as T);
     } catch (error) {
-      if (options?.tolerant && i === lastNonEmptyIndex) {
+      // C12-补拍①（tolerant 谓词细化）：真残行＝没写完（文本不以换行收尾）的末行；
+      // 写全了（带换行收尾）却 parse 不过的末行是坏行，与中间坏行一样响亮失败。
+      const tornTail = !text.endsWith('\n');
+      if (options?.tolerant && tornTail && i === lastNonEmptyIndex) {
         // 末行截断残行：不可见、不消费；物理文件原样保留（R-12）。
         continue;
       }

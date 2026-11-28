@@ -104,7 +104,7 @@ export class ExperienceLog {
   readAllWithLocations(): Array<{ experience: Experience; location: ExperienceLocation }> {
     const out: Array<{ experience: Experience; location: ExperienceLocation }> = [];
     for (const shard of this.shards()) {
-      const rows = readJsonlFile<Experience>(this.shardFile(shard));
+      const rows = readJsonlFile<Experience>(this.shardFile(shard), { tolerant: true });
       rows.forEach((row, seq) => {
         out.push({ experience: parseExperience(row), location: { shard, seq } });
       });
@@ -135,7 +135,7 @@ export class ExperienceLog {
   maxTick(): number {
     let max = -1;
     for (const shard of this.shards()) {
-      for (const row of readJsonlFile<Experience>(this.shardFile(shard))) {
+      for (const row of readJsonlFile<Experience>(this.shardFile(shard), { tolerant: true })) {
         const tick = row.tick;
         if (typeof tick === 'number' && tick > max) {
           max = tick;
@@ -153,7 +153,7 @@ export class ExperienceLog {
     this.index.clear();
     this.nextSeq.clear();
     for (const shard of this.shards()) {
-      const rows = readJsonlFile<Experience>(this.shardFile(shard));
+      const rows = readJsonlFile<Experience>(this.shardFile(shard), { tolerant: true });
       rows.forEach((row, seq) => {
         this.index.set(row.id, { shard, seq });
       });
@@ -167,7 +167,7 @@ export class ExperienceLog {
   }
 
   private readAt(location: ExperienceLocation): Experience {
-    const rows = readJsonlFile<Experience>(this.shardFile(location.shard));
+    const rows = readJsonlFile<Experience>(this.shardFile(location.shard), { tolerant: true });
     const row = rows[location.seq];
     if (row === undefined) {
       throw new NotFoundError(`经历落点失效：${location.shard}#${location.seq}`);

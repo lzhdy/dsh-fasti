@@ -261,7 +261,7 @@ export class EventLog {
   readAllVersions(): EventRecord[] {
     const out: EventRecord[] = [];
     for (const shard of this.shards()) {
-      const rows = readJsonlFile<unknown>(this.shardFile(shard));
+      const rows = readJsonlFile<unknown>(this.shardFile(shard), { tolerant: true });
       rows.forEach((row) => out.push(this.parseRow(row, shard)));
     }
     return out;
@@ -293,7 +293,7 @@ export class EventLog {
     this.expectedBytes.clear();
     this.epoch += 1;
     for (const shard of this.shards()) {
-      const rows = readJsonlFile<unknown>(this.shardFile(shard));
+      const rows = readJsonlFile<unknown>(this.shardFile(shard), { tolerant: true });
       rows.forEach((row, seq) => {
         const record = this.parseRow(row, shard);
         const location: EventLocation = { shard, seq };
@@ -314,7 +314,7 @@ export class EventLog {
   private currentRows(): Array<{ record: EventRecord; location: EventLocation }> {
     const latest = new Map<string, { version: number; record: EventRecord; location: EventLocation }>();
     for (const shard of this.shards()) {
-      const rows = readJsonlFile<unknown>(this.shardFile(shard));
+      const rows = readJsonlFile<unknown>(this.shardFile(shard), { tolerant: true });
       rows.forEach((row, seq) => {
         const record = this.parseRow(row, shard);
         const prev = latest.get(record.id);
@@ -371,7 +371,7 @@ export class EventLog {
    * 抛 CorruptedError，**绝不静默返回别人的行**（她修正过的事件被读成别的内容 = 最坏故障）。
    */
   private readAt(location: EventLocation, expect?: { id: string; version: number }): EventRecord {
-    const rows = readJsonlFile<unknown>(this.shardFile(location.shard));
+    const rows = readJsonlFile<unknown>(this.shardFile(location.shard), { tolerant: true });
     const row = rows[location.seq];
     if (row === undefined) {
       throw new NotFoundError(`事件落点失效：${location.shard}#${location.seq}`);

@@ -58,7 +58,9 @@ test('R-12 严格模式：末行半截 JSON → 抛 CorruptedError', () => {
 });
 
 test('R-12 容忍模式：末行半截 → 返回前面全部记录，不抛错', () => {
-  const text = `${JSON.stringify(VALID_A)}\n${JSON.stringify(VALID_B)}\n${TORN_TAIL}\n`;
+  // C12-补拍②：真残行不带收尾换行（append 中断的物理形态）；带换行收尾的"完整垃圾也响亮抛"
+  // 场景由下方严格模式用例覆盖，两场景互补。
+  const text = `${JSON.stringify(VALID_A)}\n${JSON.stringify(VALID_B)}\n${TORN_TAIL}`;
   const rows = parseJsonlMode<typeof VALID_A>(text, 'tolerant-tail.jsonl', { tolerant: true });
   assert.deepEqual(rows, [VALID_A, VALID_B]);
 });
@@ -69,7 +71,8 @@ test('R-12 容忍模式：末行半截不被消费（文件原样保留，下一
     const file = path.join(root, 'events', '2026-11.jsonl');
     appendJsonl(file, VALID_A);
     appendJsonl(file, VALID_B);
-    fs.appendFileSync(file, `${TORN_TAIL}\n`, 'utf8');
+    // C12-补拍②：真残行不带收尾换行（同上），断言零改动。
+    fs.appendFileSync(file, `${TORN_TAIL}`, 'utf8');
 
     const first = readJsonlFileMode<typeof VALID_A>(file, { tolerant: true });
     assert.deepEqual(first, [VALID_A, VALID_B]);

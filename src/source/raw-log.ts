@@ -76,7 +76,7 @@ export class RawLog {
     if (!isMonthKey(shard)) {
       throw new NotFoundError(`非法分片键：${shard}`);
     }
-    return readJsonlFile<RawTurn>(this.shardFile(shard)).map((row) => parseRawTurn(row, 'rawTurn'));
+    return readJsonlFile<RawTurn>(this.shardFile(shard), { tolerant: true }).map((row) => parseRawTurn(row, 'rawTurn'));
   }
 
   /** 全部原文行（按分片、seq 升序）。 */
