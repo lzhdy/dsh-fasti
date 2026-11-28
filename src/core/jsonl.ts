@@ -79,9 +79,79 @@ export function readJsonlFile<T>(filePath: string, options?: JsonlReadOptions): 
   return parseJsonl<T>(text, filePath, options);
 }
 
-/** append-only 追加一条记录。 */
+// ── C12-补1 追加前残行处置（拍-ⅩⅠ 残行边界裁定：残行非内容，追加前切除＝未完成写收尾）────
+
+export interface AppendTornTailStats {
+  /** 残行处置次数（探测到尾不净并切除）。 */
+  readonly tornTailHandled: number;
+  /** 隔离保全拷贝失败次数（尽力而为，失败仍切除，不阻主链）。 */
+  readonly quarantineCopyFailed: number;
+}
+
+let tornTailStatsCounter: AppendTornTailStats = { tornTailHandled: 0, quarantineCopyFailed: 0 };
+
+/** 残行处置遥测计数（读侧快照）。 */
+export function appendTornTailStats(): AppendTornTailStats {
+  return { ...tornTailStatsCounter };
+}
+
+export function resetAppendTornTailStats(): void {
+  tornTailStatsCounter = { tornTailHandled: 0, quarantineCopyFailed: 0 };
+}
+
+/**
+ * 追加前残行处置（C12-补1 §2.1–2.3）：探测（O(1)：stat＋1 字节读）→ 隔离保全 → 截断。
+ * 只切未终结残片（末字节 ≠ '\n' 的尾部；换行收尾判别器＝补拍① 同款判别器反向使用，
+ * 完整行永不切）；截断边界 keepBytes ＝ 最后一个 '\n'（含）的字节偏移，全文无 '\n' ＝ 0
+ * （与 §2.3 定值 `Buffer.byteLength(text.slice(0, text.lastIndexOf('\n') + 1), 'utf8')` 同值：
+ * 保留区全为完整行，UTF-8 decode→encode 逐字节往返相等）。
+ */
+function settleTornTailBeforeAppend(filePath: string): void {
+  if (!fs.existsSync(filePath)) {
+    return;
+  }
+  const size = fs.statSync(filePath).size;
+  if (size === 0) {
+    return;
+  }
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const lastByte = Buffer.alloc(1);
+    fs.readSync(fd, lastByte, 0, 1, size - 1);
+    if (lastByte[0] === 0x0a) {
+      // 尾净：干净文件追加零副作用（不产旁路、不改字节）。
+      return;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+
+  // 尾不净：残行字节（自最后一个 '\n' 之后起，全文无 '\n' 则全部）**先行隔离保全**，再截断。
+  const content = fs.readFileSync(filePath);
+  const keepBytes = content.lastIndexOf(0x0a) + 1;
+  const torn = content.subarray(keepBytes);
+  try {
+    // 旁路证据文件：L3 quarantineCorruptProjection 的 `${file}.${ts}.corrupt` 同款命名模式；
+    // 内容＝残行原始字节，不做任何转换（证据零损失）。
+    fs.writeFileSync(`${filePath}.${Date.now()}.torn`, torn);
+  } catch {
+    // 拷贝失败照样截断并遥测计数（证据保全尽力而为，主链不阻——"观测丢失不是事实丢失"）。
+    tornTailStatsCounter = {
+      tornTailHandled: tornTailStatsCounter.tornTailHandled,
+      quarantineCopyFailed: tornTailStatsCounter.quarantineCopyFailed + 1,
+    };
+  }
+  fs.truncateSync(filePath, keepBytes);
+  tornTailStatsCounter = {
+    tornTailHandled: tornTailStatsCounter.tornTailHandled + 1,
+    quarantineCopyFailed: tornTailStatsCounter.quarantineCopyFailed,
+  };
+}
+
+/** append-only 追加一条记录（C12-补1：追加前残行处置——隔离保全＋切除，追加面落在干净边界）。 */
 export function appendJsonl(filePath: string, value: unknown): void {
   ensureDir(path.dirname(filePath));
+  settleTornTailBeforeAppend(filePath);
   fs.appendFileSync(filePath, `${toJsonLine(value)}\n`, { encoding: 'utf8' });
 }
 
