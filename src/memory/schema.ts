@@ -119,6 +119,24 @@ CREATE INDEX IF NOT EXISTS idx_mw_card ON model_words(card_id);
 CREATE INDEX IF NOT EXISTS idx_mw_origin ON model_words(origin, confirmed);
 `;
 
+/**
+ * 向量行（L4 批 4 新增；一卡一向量，PRIMARY KEY card_id）。
+ *
+ * 指纹三段式入账：embedding_model（model_id）＋weights_sha256（权重哈希）＋dim。
+ * vector_fp32 = dim×4 字节 little-endian Float32（端口内已 L2 归一）。
+ * 不建外键：mem_card 与 mem_vectors 同事务全量重建，卡删向量删由 builder 保证（E8 账实对账）。
+ * 指纹不符不是开库错误（:857 降级铁律）——只读几何读数 stale=true → 批 5 向量路整路关闭。
+ */
+export const SQL_MEM_VECTORS = `
+CREATE TABLE IF NOT EXISTS mem_vectors(
+  card_id          TEXT PRIMARY KEY,
+  dim              INTEGER NOT NULL,
+  embedding_model  TEXT NOT NULL,
+  weights_sha256   TEXT NOT NULL,
+  vector_fp32      BLOB NOT NULL,
+  at_ms            INTEGER NOT NULL);
+`;
+
 /** 漏召观测（#120 数据面；与旧列无涉，原样保留）。 */
 export const SQL_MEM_MISS = `
 CREATE TABLE IF NOT EXISTS mem_miss(
@@ -168,6 +186,7 @@ export const MEMORY_SCHEMA = [
   SQL_MEM_CARD,
   SQL_MEM_CARD_FTS,
   SQL_MODEL_WORDS,
+  SQL_MEM_VECTORS,
   SQL_MEM_MISS,
   SQL_MEM_AUDIT_RUN,
   SQL_MEM_AUDIT_ITEM,
@@ -176,10 +195,11 @@ export const MEMORY_SCHEMA = [
 /**
  * 库级 schema 版本（从 1 起，只增不改）。
  * v1 首版；v2 = #117 mem_miss 增 gate_status；v3 = #124 fts tokenizer trigram→unicode61 bigram；
- * v4 = L4 批 1 新卡 schema v2（mem_card 列全换、mem_alias 移除、model_words 新增）。
+ * v4 = L4 批 1 新卡 schema v2（mem_card 列全换、mem_alias 移除、model_words 新增）；
+ * v5 = L4 批 4 向量工程（mem_vectors 新增；几何变更不可原地迁移，整库重建）。
  * 几何变更不可原地迁移，版本不符的既有库必须经影子库整库重建（charter §3.6）。
  */
-export const MEMORY_SCHEMA_VERSION = 4;
+export const MEMORY_SCHEMA_VERSION = 5;
 
 /** 期望存在的表名（测试据此核对；FTS5 内部影子表不在其列）。 */
 export const MEMORY_EXPECTED_TABLES = [
@@ -187,6 +207,7 @@ export const MEMORY_EXPECTED_TABLES = [
   'mem_card',
   'mem_card_fts',
   'model_words',
+  'mem_vectors',
   'mem_miss',
   'mem_audit_run',
   'mem_audit_item',
@@ -258,6 +279,14 @@ export const MEMORY_EXPECTED_COLUMNS: Readonly<Record<string, ReadonlyArray<read
     ['fp_confirm', 'TEXT'],
     ['confirmed_by_decision_id', 'TEXT'],
     ['source_event_version', 'INTEGER'],
+    ['at_ms', 'INTEGER'],
+  ],
+  mem_vectors: [
+    ['card_id', 'TEXT'],
+    ['dim', 'INTEGER'],
+    ['embedding_model', 'TEXT'],
+    ['weights_sha256', 'TEXT'],
+    ['vector_fp32', 'BLOB'],
     ['at_ms', 'INTEGER'],
   ],
   mem_miss: [

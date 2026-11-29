@@ -30,6 +30,7 @@ import { layoutOf, resolveDataRoot } from '../source/paths.ts';
 import { foldAdoptions } from './adoption.ts';
 import { openAdoptionStore } from './adoption-store.ts';
 import { indexTextOf as bigramIndexTextOf } from './bigram.ts';
+import type { EmbeddingPort } from './embedding-port.ts';
 import { buildCardFace } from './card-derive.ts';
 import { appendRevision, readDecisions, readRevisions } from './ledger.ts';
 import { computeCardContentHash, deriveCardId } from './lexical.ts';
@@ -37,7 +38,8 @@ import { MemoryAnchorDanglingError } from './memory-errors.ts';
 import { computeMissRetention, MISS_RETENTION_TMP_POLICY } from './miss-retention.ts';
 import type { MissRetentionPolicy, MissRetentionResult, MissRetentionRow } from './miss-retention.ts';
 import { MEMORY_SCHEMA, MEMORY_SCHEMA_VERSION, CARD_SCHEMA_TAG } from './schema.ts';
-import { cardValues, indexTextOf, MEMORY_INDEX_FILE } from './store.ts';
+import { cardValues, indexTextOf, readVectorGeometry, MEMORY_INDEX_FILE } from './store.ts';
+import type { VectorGeometryRead } from './store.ts';
 import type { TruthFingerprint } from './types.ts';
 
 // ── 冻结接口（§4.6 语义沿用；BuildReport 移除旧 aliases 字段，新增两个遥测计数）──
@@ -53,6 +55,11 @@ export interface BuildOptions {
   nowMs?: number;
   /** 留存策略覆写（#117）；仅供测试与复核注入，不作 CLI 暴露位。 */
   missRetention?: MissRetentionPolicy;
+  /**
+   * 可选向量端口（批 4）。缺省或 unavailable → 跳过向量零行（纯词法降级，不故障）。
+   * 端口由 CLI 在 --embedding-model 时注入；builder 只认契约不认实现。
+   */
+  embedding?: EmbeddingPort;
 }
 
 /** 漏召留存对账报告块（dry-run 与 apply 同口径，只报事实不做判断）。 */
@@ -69,6 +76,14 @@ export interface MissRetentionReport {
   readonly policyVersion: string;
 }
 
+/**
+ * 向量几何判定三态（裁-E 报告口径）：
+ *  - absent：本次未启用向量（无端口或端口 unavailable）→ CLI 显眼提示；
+ *  - consistent：库内指纹与本次配置一致（含首次建库空向量表）；
+ *  - stale：库内指纹与本次配置不符（换模型 A→B）→ 批 5 向量路整路关闭。
+ */
+export type VectorGeometryStatus = 'absent' | 'consistent' | 'stale';
+
 export interface BuildReport {
   /** dryRun 时为 null。 */
   revision: number | null;
@@ -83,6 +98,18 @@ export interface BuildReport {
   danglingAnchors: string[];
   outputDir: string;
   missRetention?: MissRetentionReport;
+  /** 本次落向量行数（无端口恒 0）。 */
+  vectors: number;
+  /** 本次启用向量时的 modelId；未启用/unavailable 恒 null。 */
+  vectorModel: string | null;
+  /** 本次权重哈希（available 时；否则 null）。 */
+  vectorWeightsSha256: string | null;
+  /** 向量几何三态（裁-E）。 */
+  vectorStatus: VectorGeometryStatus;
+  /** 输出影子库内的向量读数（E8/E9 断言用）。 */
+  vectorGeometry: VectorGeometryRead;
+  /** 目标库（realIndexDir）内的向量读数——换模型前的旧指纹（裁-E ②）。 */
+  storedVectorGeometry: VectorGeometryRead;
 }
 
 // ── 真值读取与折叠 ───────────────────────────────────────────────────────
@@ -180,6 +207,8 @@ interface CardRow {
   readonly cardId: string;
   readonly values: ReturnType<typeof cardValues>;
   readonly cueText: string;
+  /** 五源词形原文串（embed 输入；与 bigram cueText 分开，各走各路）。 */
+  readonly embedText: string;
   readonly droppedTooLong: number;
   readonly droppedH7: number;
 }
@@ -229,11 +258,13 @@ function materializeCard(
     hitCount: 0,
     lastHitMs: null,
   };
+  const embedText = indexTextOf(card, []);
   return {
     cardId: card.cardId,
     values: cardValues(card),
     // 五源原文串 → bigram 单元序列（confirmedModelWords 本批恒 []）。
-    cueText: bigramIndexTextOf(indexTextOf(card, [])),
+    cueText: bigramIndexTextOf(embedText),
+    embedText,
     droppedTooLong: face.droppedTooLong,
     droppedH7: face.droppedH7,
   };
@@ -259,6 +290,23 @@ function readCardHashes(dir: string): Array<{ cardId: string; hash: string }> {
       cardId: String(row['card_id']),
       hash: sha256Hex(JSON.stringify(columns.map((c) => row[c] ?? null))),
     }));
+  } finally {
+    db.close();
+  }
+}
+
+/** 只读打开目录内索引库取向量几何读数（库不存在返回 absent）。 */
+function vectorGeometryOf(
+  dir: string,
+  expected?: { readonly modelId: string; readonly weightsSha256?: string },
+): VectorGeometryRead {
+  const file = path.join(dir, MEMORY_INDEX_FILE);
+  if (!fs.existsSync(file)) {
+    return { present: false, rowCount: 0, models: [], stale: false };
+  }
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    return readVectorGeometry(db, expected);
   } finally {
     db.close();
   }
@@ -430,6 +478,21 @@ export async function buildMemoryIndex(options: BuildOptions): Promise<BuildRepo
   replayDecisions(realIndexDir, rows);
   replayAdoptions(realIndexDir, rows);
 
+  // ── 向量计划（批 4）：端口缺省/unavailable → 零向量（纯词法降级，不故障）──
+  // availability 是同步缓存（工厂已判定），embed 为 async；批量一次调用，逐卡取回。
+  const embedding = options.embedding;
+  const availability = embedding?.availability();
+  const vectorEnabled = embedding !== undefined && availability?.state === 'available';
+  const vectorModel = vectorEnabled && availability?.state === 'available' ? availability.modelId : null;
+  const vectorWeightsSha256 = vectorEnabled && availability?.state === 'available'
+    ? availability.weightsSha256
+    : null;
+  let vectors: Float32Array[] = [];
+  if (vectorEnabled && embedding !== undefined) {
+    // 空卡集不调端口；非空时按五源词形串批量 embed（等长、dim 维、已 L2 归一）。
+    vectors = rows.length === 0 ? [] : await embedding.embed(rows.map((r) => r.embedText));
+  }
+
   // 影子位置（§4.6⑦ + charter §3.6）：dryRun 落 os.tmpdir()（真实根零触碰）；
   // apply 落 realIndexDir 内临时目录——与目标同卷，rename 才是原子（跨卷 EXDEV 会直接失败）。
   let shadowDir: string;
@@ -466,6 +529,23 @@ export async function buildMemoryIndex(options: BuildOptions): Promise<BuildRepo
         cardStmt.run(...row.values);
         ftsStmt.run(row.cardId, row.cueText);
       }
+      // 向量逐行落表（同事务，与卡同生共死）；端口缺席时表存在但零行。
+      // BLOB = dim×4 字节 little-endian Float32（端口已 L2 归一，批 5 零换算）。
+      if (vectorEnabled && vectorModel !== null && vectorWeightsSha256 !== null) {
+        const vecStmt = db.prepare(
+          `INSERT INTO mem_vectors(card_id, dim, embedding_model, weights_sha256, vector_fp32, at_ms)
+           VALUES (?,?,?,?,?,?)`,
+        );
+        const dim = embedding?.dim ?? 0;
+        const written = Math.min(vectors.length, rows.length);
+        for (let i = 0; i < written; i += 1) {
+          const vec = vectors[i];
+          const row = rows[i];
+          if (vec === undefined || row === undefined) continue;
+          const blob = Buffer.from(vec.buffer, vec.byteOffset, vec.byteLength);
+          vecStmt.run(row.cardId, dim, vectorModel, vectorWeightsSha256, blob, nowMs);
+        }
+      }
       db.exec('COMMIT');
     } catch (error) {
       try { db.exec('ROLLBACK'); } catch { /* 不掩盖原始错误 */ }
@@ -485,7 +565,22 @@ export async function buildMemoryIndex(options: BuildOptions): Promise<BuildRepo
     const policy = options.missRetention ?? { ...MISS_RETENTION_TMP_POLICY, asOfMs: nowMs };
     const retention = retentionOf(realIndexDir, policy);
 
+    // 向量几何读数：影子库（本次产物）＋目标库（切换前的旧指纹，裁-E ②）。
+    // 目标库读数带本次期望指纹 → stale 字段直接反映「换模型 A→B」的过期判定。
+    const expectedVector = vectorModel === null
+      ? undefined
+      : { modelId: vectorModel, weightsSha256: vectorWeightsSha256 ?? undefined };
+    const vectorGeometry = vectorGeometryOf(shadowDir);
+    // 切换前的目标库旧指纹（裁-E ② dry-run 显影「模型 A→B」用）。
+    const storedVectorGeometry = vectorGeometryOf(realIndexDir, expectedVector);
+    // 三态判定：未启用→absent；否则按「报告所对应的库」指纹比对：
+    //  - dry-run：报告面向切换前的目标库 → 用 storedVectorGeometry（旧 A vs 配置 B → stale）；
+    //  - apply：报告面向切换后的新库 → 用切换后的读数（新 B vs 配置 B → consistent）。
+    const statusFrom = (geom: VectorGeometryRead): VectorGeometryStatus =>
+      !vectorEnabled ? 'absent' : geom.stale ? 'stale' : 'consistent';
+
     if (options.dryRun) {
+      const vectorStatus = statusFrom(storedVectorGeometry);
       return {
         revision: null,
         fingerprint,
@@ -497,11 +592,20 @@ export async function buildMemoryIndex(options: BuildOptions): Promise<BuildRepo
         danglingAnchors,
         outputDir: shadowDir,
         missRetention: retention?.report,
+        vectors: vectorGeometry.rowCount,
+        vectorModel,
+        vectorWeightsSha256,
+        vectorStatus,
+        vectorGeometry,
+        storedVectorGeometry,
       };
     }
 
     // apply：原子切换（同卷：影子在 realIndexDir 内）+ 账本追加一行。
     atomicSwap(shadowDir, realIndexDir);
+    // apply 报告面向切换后的新库：重读其指纹判定三态（换模型 B 切换后 → consistent）。
+    const appliedGeometry = vectorGeometryOf(realIndexDir, expectedVector);
+    const vectorStatus = statusFrom(appliedGeometry);
     // revision 单调递增：读既有账本最大 revision + 1（空账本从 1 起）。
     const prior = readRevisionNumbers(realIndexDir);
     const revision = prior.length === 0 ? 1 : Math.max(...prior) + 1;
@@ -532,6 +636,12 @@ export async function buildMemoryIndex(options: BuildOptions): Promise<BuildRepo
       danglingAnchors,
       outputDir: realIndexDir,
       missRetention: retention?.report,
+      vectors: vectorGeometry.rowCount,
+      vectorModel,
+      vectorWeightsSha256,
+      vectorStatus,
+      vectorGeometry,
+      storedVectorGeometry,
     };
   } finally {
     // 仅 apply 后清理影子目录（文件已 rename 到 realIndexDir）；

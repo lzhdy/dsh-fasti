@@ -1,3 +1,7 @@
+# L4 批 4：embedding 模型权重零入 git（手动放置于 <dataRoot>/models/embedding/<model_id>/）
+# 测试用微型 ONNX 走 tests/fixtures/toy-embedding/（非 models 目录，不受此规则影响）
+models/
+
 # 依赖
 node_modules/
 # 构建产物（可从源码重建）

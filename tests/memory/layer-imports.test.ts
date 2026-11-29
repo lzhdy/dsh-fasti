@@ -73,7 +73,11 @@ function storeClosure(files: ReadonlyMap<string, string>): Set<string> {
 }
 
 /** 低层纯函数模块：不得直接或传递依赖 store。 */
-const LEAF_MODULES = ['lexical', 'card-derive', 'bigram', 'time-expr', 'time-lexicon', 'time-resolve', 'serial'] as const;
+// 批 4 增 'embedding-port'：可选向量端口是低层纯能力，零 import store/builder（§5-2 红线）。
+const LEAF_MODULES = [
+  'lexical', 'card-derive', 'bigram', 'time-expr', 'time-lexicon', 'time-resolve', 'serial',
+  'embedding-port',
+] as const;
 
 function loadMemoryGraph(): Map<string, string> {
   const files = new Map<string, string>();
@@ -92,7 +96,7 @@ test('G1 前置：store.ts 与低层模块文件存在', () => {
   }
 });
 
-test('G1 无环：七个低层模块均不在 store 闭包内', () => {
+test('G1 无环：八个低层模块均不在 store 闭包内（含批 4 embedding-port）', () => {
   const files = loadMemoryGraph();
   const closure = storeClosure(files);
   for (const mod of LEAF_MODULES) {

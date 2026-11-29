@@ -71,10 +71,45 @@ function columnNamesOf(createSql: string): string[] {
   return names;
 }
 
-test('schema 版本从 1 起，v4 起 L4 新卡 schema v2（#117→v2，#124→v3，批 1→v4）', () => {
+test('schema 版本从 1 起，v5 起 L4 向量工程（#117→v2，#124→v3，批 1→v4，批 4→v5）', () => {
   // v1 首版；v2 = #117 mem_miss 增 gate_status；v3 = #124 fts unicode61 bigram；
-  // v4 = L4 批 1：mem_card 列全换、mem_alias 移除、model_words 新增、card_schema='v2' 独立戳。
-  assert.equal(MEMORY_SCHEMA_VERSION, 4);
+  // v4 = L4 批 1：mem_card 列全换、mem_alias 移除、model_words 新增、card_schema='v2' 独立戳；
+  // v5 = L4 批 4：mem_vectors 新增（向量几何整库重建）。
+  assert.equal(MEMORY_SCHEMA_VERSION, 5);
+});
+
+test('批 4 v5 追加：mem_vectors 六列 + 一卡一向量主键 + 无外键 + schema_version 戳', async () => {
+  assert.deepEqual(MEMORY_EXPECTED_COLUMNS['mem_vectors'], [
+    ['card_id', 'TEXT'],
+    ['dim', 'INTEGER'],
+    ['embedding_model', 'TEXT'],
+    ['weights_sha256', 'TEXT'],
+    ['vector_fp32', 'BLOB'],
+    ['at_ms', 'INTEGER'],
+  ]);
+  await withTempRoot(async (root) => {
+    const indexDir = path.join(root, 'projection', 'memory-index');
+    const handle = openMemoryWrite({ indexDir });
+    try {
+      const db = new DatabaseSync(path.join(indexDir, 'memory-index.sqlite'), { readOnly: true });
+      try {
+        const sql = (db
+          .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='mem_vectors'")
+          .get() as { sql: string }).sql;
+        assert.match(sql, /card_id\s+TEXT\s+PRIMARY KEY/, '一卡一向量主键');
+        assert.doesNotMatch(sql, /REFERENCES|FOREIGN KEY/i, '不建外键（同事务全量重建保证账实一致）');
+        assert.match(sql, /vector_fp32\s+BLOB/, '向量 BLOB 列');
+        const stamped = db
+          .prepare("SELECT value FROM schema_meta WHERE key='schema_version'")
+          .get() as { value: string };
+        assert.equal(stamped.value, String(MEMORY_SCHEMA_VERSION), 'schema_version 戳=v5');
+      } finally {
+        db.close();
+      }
+    } finally {
+      await handle.close();
+    }
+  });
 });
 
 test('期望表/索引清单与方案 §3.2 一致', () => {
@@ -84,6 +119,7 @@ test('期望表/索引清单与方案 §3.2 一致', () => {
     'mem_card',
     'mem_card_fts',
     'mem_miss',
+    'mem_vectors',
     'model_words',
     'schema_meta',
   ]);

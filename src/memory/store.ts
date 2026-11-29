@@ -351,6 +351,53 @@ export function assertCardSchemaV2(db: DatabaseSync, file: string): void {
   }
 }
 
+/**
+ * 向量几何只读读数（批 4 §2.6；批 5 查询侧消费）。
+ *
+ * `stale=true` 的条件（任一命中）：
+ *  - 库内存在多于一个 embedding_model（混库）；
+ *  - 调用方给了 expected 且库内指纹（modelId / weightsSha256）与之不符；
+ *  - 期望指纹缺失但库内有向量且无可比对基线（保守判过期，交批 5 硬门关闭向量路）。
+ * 纯 SELECT、零写；`tableMissing` 时返回 present=false（无向量 ≠ 故障，纯词法照常）。
+ *
+ * 注意：指纹不符**不抛错、不拒库**（:857 降级铁律；裁-D）——拒的只是向量路，字面路完好。
+ */
+export interface VectorGeometryRead {
+  readonly present: boolean;
+  readonly rowCount: number;
+  readonly models: readonly string[];
+  readonly stale: boolean;
+}
+
+export function readVectorGeometry(
+  db: DatabaseSync,
+  expected?: { readonly modelId: string; readonly weightsSha256?: string },
+): VectorGeometryRead {
+  const table = db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mem_vectors'")
+    .get() as { name: string } | undefined;
+  if (table === undefined) {
+    return { present: false, rowCount: 0, models: [], stale: expected !== undefined };
+  }
+  const row = db
+    .prepare('SELECT COUNT(*) AS n, COUNT(DISTINCT embedding_model) AS m FROM mem_vectors')
+    .get() as { n: number; m: number };
+  const modelRows = db
+    .prepare('SELECT DISTINCT embedding_model AS model, weights_sha256 AS hash FROM mem_vectors ORDER BY embedding_model')
+    .all() as Array<{ model: string; hash: string }>;
+  const models = modelRows.map((r) => r.model);
+  let stale = row.m > 1;
+  if (expected !== undefined && row.n > 0) {
+    if (!models.includes(expected.modelId)) {
+      stale = true;
+    } else if (expected.weightsSha256 !== undefined) {
+      const match = modelRows.find((r) => r.model === expected.modelId);
+      if (match === undefined || match.hash !== expected.weightsSha256) stale = true;
+    }
+  }
+  return { present: true, rowCount: row.n, models, stale };
+}
+
 /** 读柄实现（只读打开，不建表、不创建文件）。 */
 class ReadHandle implements MemoryReadHandle, MemoryInternalReadHandle {
   protected db: DatabaseSync | null;

@@ -33,6 +33,8 @@ import { pathToFileURL } from 'node:url';
 
 import { buildMemoryIndex } from '../src/memory/builder.ts';
 import type { BuildReport } from '../src/memory/builder.ts';
+import { createOnnxEmbeddingPort } from '../src/memory/embedding-port.ts';
+import type { EmbeddingPort } from '../src/memory/embedding-port.ts';
 import { parseJsonStrict, readFileStrict } from '../src/core/fsx.ts';
 import { computeMissTermHash, validateMissInput } from '../src/memory/miss.ts';
 import { MEMORY_INDEX_FILE } from '../src/memory/store.ts';
@@ -49,6 +51,8 @@ interface CliOptions {
   sinceRevision: number | undefined;
   replayMisses: string | undefined;
   dumpMiss: string | undefined;
+  /** 批 4：可选向量模型 id（缺省＝无端口＝纯词法，不启用向量路）。 */
+  embeddingModel: string | undefined;
   json: boolean;
   help: boolean;
 }
@@ -61,6 +65,7 @@ function parseArgs(argv: string[]): CliOptions {
     sinceRevision: undefined,
     replayMisses: undefined,
     dumpMiss: undefined,
+    embeddingModel: undefined,
     json: false,
     help: false,
   };
@@ -114,6 +119,15 @@ function parseArgs(argv: string[]): CliOptions {
         options.dumpMiss = value;
         break;
       }
+      case '--embedding-model': {
+        const value = argv[i + 1];
+        if (value === undefined) {
+          throw new Error('参数 --embedding-model 缺少取值');
+        }
+        i += 1;
+        options.embeddingModel = value;
+        break;
+      }
       case '--json':
         options.json = true;
         break;
@@ -126,6 +140,15 @@ function parseArgs(argv: string[]): CliOptions {
     }
   }
   return options;
+}
+
+/** model_id → 维度（§0.3 选型定值）；未知名取 768 并在指纹自证不符时自动降级。 */
+function embeddingDimOf(modelId: string): number {
+  const id = modelId.toLowerCase();
+  if (id.includes('bge-small')) return 512;
+  if (id.includes('bge-m3')) return 1024;
+  if (id.includes('toy') || id.includes('fixture') || id.includes('test')) return 8;
+  return 768;
 }
 
 function usage(): string {
@@ -142,6 +165,9 @@ function usage(): string {
     '                          与 --apply 联用且经二次确认后才经写柄逐条灌入（§4.9）',
     '  --dump-miss <file>      裁剪前取证出口（#117 PF-1 配套）：只读导出 mem_miss 全表为 JSONL，',
     '                          零写库、不跑构建流；先 --dump-miss 再裁剪，才保得住事件级证据',
+    '  --embedding-model <id>  批 4 可选向量模型 id（如 bge-base-zh-v1.5@onnx-int8）；',
+    '                          权重放 <dataRoot>/models/embedding/<id>/（model.onnx＋vocab.txt）。',
+    '                          缺省＝无端口＝纯词法；端口/权重/指纹不可用自动降级，绝不故障。',
     '  --json                  输出 JSON 报告（机器可读）',
     '  --help                  本帮助',
     '',
@@ -150,6 +176,37 @@ function usage(): string {
     '      任何一步失败：旧库保持在位、tmp 清理、退出码非零。',
     '',
   ].join('\n');
+}
+
+/**
+ * 向量几何三态文案（裁-E）：
+ *  - absent：本次未启用向量（显眼提示，防无意抹除不自知）；
+ *  - consistent：库内指纹与配置一致（含首次建库）；
+ *  - stale：库内指纹与本次配置不符（换模型 A→B）→ 批 5 向量路整路关闭。
+ */
+function vectorStatusLines(report: BuildReport): string[] {
+  const stored = report.storedVectorGeometry;
+  const storedModels = stored.models.length === 0 ? '（空）' : stored.models.join(', ');
+  if (report.vectorStatus === 'absent') {
+    return [
+      '── 向量几何 ────────────────────────────────────────────────────',
+      '⚠ 本次重建未启用向量（未传 --embedding-model）：向量路关闭；',
+      `  目标库内旧向量指纹 ${storedModels} 将被清空，检索退为纯字面路。`,
+      '  若此前依赖向量召回，请显式传 --embedding-model 重跑。',
+    ];
+  }
+  if (report.vectorStatus === 'stale') {
+    return [
+      '── 向量几何 ────────────────────────────────────────────────────',
+      `库内指纹 ${storedModels} vs 配置 ${report.vectorModel ?? '（空）'} → 过期（换模型）：`,
+      '  本次已按新指纹全量重算并原子切换；切换后向量路恢复。',
+    ];
+  }
+  return [
+    '── 向量几何 ────────────────────────────────────────────────────',
+    `库内指纹 ${storedModels} vs 配置 ${report.vectorModel ?? '（空）'} → 一致` +
+      `（本次落向量 ${report.vectors} 行，模型 ${report.vectorModel ?? '—'}）。`,
+  ];
 }
 
 /** 人读的报告。 */
@@ -174,6 +231,8 @@ function formatReport(report: BuildReport): string {
   lines.push(`卡行数      ：${report.cards}`);
   lines.push(`漏召观测行  ：${report.misses}`);
   lines.push(`要点丢弃    ：超长 ${report.droppedTooLong}／H7 ${report.droppedH7}（只观测不参与决策）`);
+  lines.push(`向量行      ：${report.vectors}（模型 ${report.vectorModel ?? '—'}）`);
+  lines.push(...vectorStatusLines(report));
   const retention = report.missRetention;
   if (retention !== undefined) {
     lines.push('');
@@ -207,6 +266,8 @@ function formatPreview(preview: BuildReport, dataRoot: string): string {
     `影子 diff   ：added=${preview.shadowDiff.added} removed=${preview.shadowDiff.removed} changed=${preview.shadowDiff.changed}`,
     `卡/漏召     ：${preview.cards} / ${preview.misses}`,
     `要点丢弃    ：超长 ${preview.droppedTooLong}／H7 ${preview.droppedH7}`,
+    `向量行      ：${preview.vectors}（模型 ${preview.vectorModel ?? '—'}）`,
+    ...vectorStatusLines(preview),
     ...(preview.missRetention === undefined
       ? []
       : [
@@ -431,12 +492,27 @@ async function main(): Promise<void> {
     return;
   }
 
+  // 批 4：显式 --embedding-model 才注入端口；缺省＝无端口＝纯词法（降级铁律）。
+  // 模型 id 中的 '/' 与 '@' 均为目录名合法字符；模型资产手动放置，零下载。
+  let embeddingPort: EmbeddingPort | undefined;
+  if (options.embeddingModel !== undefined) {
+    embeddingPort = await createOnnxEmbeddingPort({
+      modelId: options.embeddingModel,
+      dim: embeddingDimOf(options.embeddingModel),
+      modelDir: path.join(
+        resolveDataRoot({ dataRoot }),
+        'models', 'embedding', options.embeddingModel,
+      ),
+    });
+  }
+
   const runBuild = async (dryRun: boolean): Promise<BuildReport> => {
     try {
       return await buildMemoryIndex({
         dataRoot,
         dryRun,
         sinceRevision: options.sinceRevision,
+        embedding: embeddingPort,
       });
     } catch (error) {
       process.stderr.write(`错误：${(error as Error).message}\n`);
