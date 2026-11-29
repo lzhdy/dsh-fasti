@@ -476,6 +476,16 @@ class OpenAiCompatEmbeddingPort implements EmbeddingPort {
 
   async embed(texts: readonly string[]): Promise<Float32Array[]> {
     if (texts.length === 0) return [];
+    // 服务端批量上限（KaLM 服务 max_batch=64；调研报告 §18.4）——超限分批串行请求。
+    const results: Float32Array[] = [];
+    const BATCH = 64;
+    for (let start = 0; start < texts.length; start += BATCH) {
+      results.push(...(await this.embedOnce(texts.slice(start, start + BATCH))));
+    }
+    return results;
+  }
+
+  private async embedOnce(texts: readonly string[]): Promise<Float32Array[]> {
     const headers: Record<string, string> = { 'content-type': 'application/json' };
     if (this.apiKey !== undefined) headers['authorization'] = `Bearer ${this.apiKey}`;
     let response: { ok: boolean; status: number; json(): Promise<unknown> };
