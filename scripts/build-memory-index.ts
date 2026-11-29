@@ -11,7 +11,9 @@
  *     --yes 供自动化跳过交互，但指纹与 diff 仍先打印（§11.1）；
  *  4. **真值只读** —— 只读 experiences/events 的 JSONL，从不打开 fasti.sqlite；
  *     写入只发生在 projection/memory-index/ 内（影子 tmp → fsync → rename → 账本追加）；
- *  5. **零正文** —— 构建器只搬运已种子卡的内容并回放决策，不生成任何线索文本。
+ *  5. **零正文 v2 口径** —— 正文类内容仍为零（禁列＋gist ≤60 硬顶＋H7＋40 码点四道执法）；
+ *     线索词形由确定性派生层（card-derive.ts）从事件固化字段产出，不调 LLM、不读 raw、
+ *     summary 只作 H7 反查参照物永不产词（裁-3／裁-4）。
  *
  * 运行（Node ≥ 22，类型剥离直跑，无需构建）：
  *   node scripts/build-memory-index.ts --data-root <临时根>              # 试运行（默认）
@@ -155,7 +157,7 @@ function formatReport(report: BuildReport): string {
   const lines: string[] = [];
   lines.push('');
   lines.push('══════════════════════════════════════════════════════════════');
-  lines.push('  记忆层 v1 · 离线构建报告（C2）');
+  lines.push('  记忆层 v2 · 离线构建报告（L4 批 1 schema v2）');
   lines.push('══════════════════════════════════════════════════════════════');
   lines.push(`模式        ：${report.revision === null ? '试运行（真实根零写入）' : '真写'}`);
   lines.push(`输出目录    ：${report.outputDir}`);
@@ -170,8 +172,8 @@ function formatReport(report: BuildReport): string {
   lines.push('');
   lines.push('── 规模 ────────────────────────────────────────────────────────');
   lines.push(`卡行数      ：${report.cards}`);
-  lines.push(`别名行数    ：${report.aliases}`);
   lines.push(`漏召观测行  ：${report.misses}`);
+  lines.push(`要点丢弃    ：超长 ${report.droppedTooLong}／H7 ${report.droppedH7}（只观测不参与决策）`);
   const retention = report.missRetention;
   if (retention !== undefined) {
     lines.push('');
@@ -203,7 +205,8 @@ function formatPreview(preview: BuildReport, dataRoot: string): string {
     `真值指纹    ：${preview.fingerprint.aggregate}`,
     `分片数      ：${preview.fingerprint.files.length}`,
     `影子 diff   ：added=${preview.shadowDiff.added} removed=${preview.shadowDiff.removed} changed=${preview.shadowDiff.changed}`,
-    `卡/别名/漏召：${preview.cards} / ${preview.aliases} / ${preview.misses}`,
+    `卡/漏召     ：${preview.cards} / ${preview.misses}`,
+    `要点丢弃    ：超长 ${preview.droppedTooLong}／H7 ${preview.droppedH7}`,
     ...(preview.missRetention === undefined
       ? []
       : [
