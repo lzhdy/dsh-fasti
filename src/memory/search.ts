@@ -215,7 +215,11 @@ function judgeCandidate(
 ): Verdict {
   const evidenceWords: string[] = [];
   const evidenceSources: string[] = [];
-  const words = collectWordForms(forms, ablation);
+  // 批 9-R3（业界对齐，主控批准）：**时间词不参与字面证据判定**——业界 query context（文本打分）
+  // 与 filter context（时间范围过滤）严格分工：时间约束由 occurred_ms 时间窗负责，不充当
+  // 「跨主题共享的通用证据」（实测「每天」180 次/「每周」180 次作为证据导致大量误提交）。
+  // 消融开关 ablation.time 仍控制时间源（用于消融考试的对照实验）。
+  const words = collectWordForms(forms, ablation).filter((w) => w.source !== 'time');
   for (const { word, source } of words) {
     const wNorm = normalizeLexicalText(word);
     if (hasEvidence(qNorm, wNorm)) {
@@ -223,20 +227,14 @@ function judgeCandidate(
       evidenceSources.push(source);
     }
   }
+  // 两级判据（批 9-R3 定稿）：
+  //   ① 精确性闸：至少一条**整词包含**证据（防 IDF 密度把语义无关卡放行——实测去掉后违规 2244）
+  //   ② 抗通用词闸：IDF 密度 ≥ GATE_DENSITY（防通用词跨主题充当证据——实测「每天」180 次）
+  // 两级都过才 hit；无表（旧库/降级）只走①，行为兼容。
   if (evidenceWords.length > 0) {
-    // 批 9-R：有词形命中 → 按 IDF 加权和判定「够了没有」（通用词贡献趋零，特征词撑证据）。
-    // 无表（旧库/降级）退回「≥1 词形」旧口径——行为兼容。
-    // 词形集不在快照时（表与卡面不同源——如探针 query bigram 不在卡面语料）按未知单元=0 权重
-    // 处理而非 fail-loud：IDF 表是「证据够不够」的评分器，不是「卡面合法性」的守卫——
-    // 评分缺数据按 0 计（宁弃勿错），守卫职责留在卡面构建侧。
     if (termIdfTable !== null && termIdfTable !== undefined) {
       const queryUnitSet = new Set(emitUnits(qNorm));
-      // 判定口径（批 9-R 修正，主控「一个字说两遍不等于两份证据」批示）：**卡内跨字段去重**——
-      // 同一 bigram 在多个字段重复出现只计一次权重；否则通用词在多字段出现会凑出假证据
-      //（实测：'每天' 在要点+时间两字段 → 权重翻倍越过 gate，提交完全不相关的卡）。
       const seenGrams = new Set<string>();
-      // 索引期剔除纪律（业界调研 + 主控批准）：无区分度 bigram 不进证据判定——
-      // 等价 Lucene/ES 索引期 StopFilter，与本表同源（分析器一致纪律）。
       const prunedSet = new Set(termIdfTable.prunedGrams ?? []);
       let weightSum = 0;
       for (const { word } of words) {
@@ -249,7 +247,6 @@ function judgeCandidate(
         }
       }
       if (weightSum / termIdfTable.fieldDocumentCount < GATE_DENSITY) {
-        // IDF 和不足：有词形但都是通用词——不构成证据（宁弃勿错）。
         const hint = card === undefined ? [] : collectHint(qNorm, forms, ablation);
         return { state: 'rejected', evidenceWords: [], evidenceSources: [], hint, reasons: ['idf-below-gate'] };
       }

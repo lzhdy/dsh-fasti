@@ -114,11 +114,16 @@ interface TemplateContent {
   readonly neighbor: EventContent;
 }
 
-type TemplateBuilder = (ctx: { readonly rng: Rng; readonly name: string }) => TemplateContent;
+type TemplateBuilder = (ctx: {
+  readonly rng: Rng;
+  readonly name: string;
+  /** 变体序号（0..9）——批 9-R3：日期按变体序号唯一分配（同模板不同簇不撞日期）。 */
+  readonly variantIdx: number;
+}) => TemplateContent;
 
 const TEMPLATES: readonly TemplateBuilder[] = [
   // 1. 荷花翻倍题（无高危标签）
-  ({ rng, name }) => {
+  ({ rng, name, variantIdx }) => {
     const d1 = rint(rng, 26, 40);
     const d2 = d1 - rint(rng, 2, 6);
     const gold: EventContent = {
@@ -151,9 +156,10 @@ const TEMPLATES: readonly TemplateBuilder[] = [
     };
   },
   // 2. 退押金（承诺＋日期）
-  ({ rng, name }) => {
-    const month = pick(rng, [11, 12]);
-    const day = rint(rng, 5, 28);
+  ({ rng, name, variantIdx }) => {
+    // 批 9-R3：日期按变体序号唯一分配（11月1..10）——贴近真实"一天一件事"，跨主题不撞日期
+    const month = 11;
+    const day = 1 + variantIdx;
     const amount = rint(rng, 16, 32) * 100;
     const day2 = Math.max(3, day - rint(rng, 3, 7));
     const amount2 = amount + pick(rng, [-400, 400]);
@@ -187,7 +193,7 @@ const TEMPLATES: readonly TemplateBuilder[] = [
     };
   },
   // 3. 报价单（承诺）
-  ({ rng, name }) => {
+  ({ rng, name, variantIdx }) => {
     const amount = (rint(rng, 28, 56) / 10).toFixed(1);
     const weekday = pick(rng, WEEKDAYS);
     const amount2 = (Number(amount) + 0.4).toFixed(1);
@@ -214,12 +220,12 @@ const TEMPLATES: readonly TemplateBuilder[] = [
     };
   },
   // 4. 图书馆借书（日期）
-  ({ rng, name }) => {
+  ({ rng, name, variantIdx }) => {
     const books = ['时间简史', '果壳中的宇宙', '沉默的大多数', '围城', '人类简史', '活着', '百年孤独', '乡土中国'] as const;
     const book = pick(rng, books);
     const book2 = pick(rng, books.filter((b) => b !== book));
-    const month = pick(rng, [11, 12]);
-    const day = rint(rng, 5, 28);
+    const month = 10;   // 批 9-R3：借书独占 10 月（与退押金 11 月、团建 12 月互不重叠）
+    const day = 11 + variantIdx;
     const day2 = Math.max(3, day - rint(rng, 2, 5));
     const gold: EventContent = {
       keyPoints: [`在图书馆借了《${book}》`, `还书日期是${month}月${day}日`, '逾期一天罚款五角'],
@@ -243,7 +249,7 @@ const TEMPLATES: readonly TemplateBuilder[] = [
     };
   },
   // 5. 健身计划（否定）
-  ({ rng, name }) => {
+  ({ rng, name, variantIdx }) => {
     const freq = rint(rng, 2, 4);
     const km = rint(rng, 3, 8);
     const minutes = rint(rng, 30, 60);
@@ -269,7 +275,7 @@ const TEMPLATES: readonly TemplateBuilder[] = [
     };
   },
   // 6. 面试安排（日期＋原话）
-  ({ rng, name }) => {
+  ({ rng, name, variantIdx }) => {
     const weekday = pick(rng, WEEKDAYS);
     const hour = pick(rng, [10, 14, 15, 16]);
     const form = pick(rng, ['视频', '电话'] as const);
@@ -297,7 +303,7 @@ const TEMPLATES: readonly TemplateBuilder[] = [
     };
   },
   // 7. 快递理赔（承诺）
-  ({ rng, name }) => {
+  ({ rng, name, variantIdx }) => {
     const amount = rint(rng, 6, 15) * 10;
     const workdays = rint(rng, 3, 7);
     const amount2 = amount + 30;
@@ -324,7 +330,7 @@ const TEMPLATES: readonly TemplateBuilder[] = [
     };
   },
   // 8. 猫看病（强断言）
-  ({ rng, name }) => {
+  ({ rng, name, variantIdx }) => {
     const cat = pick(rng, ['糯米', '年糕', '豆豆', '煤球', '橘子', '布丁'] as const);
     const illness = pick(rng, ['猫藓', '耳螨'] as const);
     const freq = rint(rng, 2, 3);
@@ -351,11 +357,11 @@ const TEMPLATES: readonly TemplateBuilder[] = [
     };
   },
   // 9. 团建（日期）
-  ({ rng, name }) => {
+  ({ rng, name, variantIdx }) => {
     const place = pick(rng, ['莫干山', '千岛湖', '崇明岛', '乌镇', '西塘'] as const);
     const place2 = place === '西塘' ? '乌镇' : '西塘';
-    const month = pick(rng, [12, 1]);
-    const day = rint(rng, 5, 28);
+    const month = 12;
+    const day = 1 + variantIdx;
     const cost = rint(rng, 6, 12) * 100;
     const gold: EventContent = {
       keyPoints: [`团建定在${month}月${day}日去${place}`, `两天一夜，人均预算${cost}元`, `${name}负责订车`],
@@ -379,11 +385,11 @@ const TEMPLATES: readonly TemplateBuilder[] = [
     };
   },
   // 10. 学车（日期）
-  ({ rng, name }) => {
+  ({ rng, name, variantIdx }) => {
     const subject = pick(rng, ['科目二', '科目三'] as const);
     const subject2 = subject === '科目二' ? '科目三' : '科目二';
-    const month = pick(rng, [11, 12]);
-    const day = rint(rng, 5, 28);
+    const month = 12;
+    const day = 11 + variantIdx;
     const coach = pick(rng, ['王', '李', '赵', '钱'] as const);
     const gold: EventContent = {
       keyPoints: [`${subject}考试约在${month}月${day}日`, `教练姓${coach}，让提前半小时到`, '考场在东郊'],
@@ -407,7 +413,7 @@ const TEMPLATES: readonly TemplateBuilder[] = [
     };
   },
   // 11. 基金定投（日期）
-  ({ rng, name }) => {
+  ({ rng, name, variantIdx }) => {
     const day = rint(rng, 5, 28);
     const amount = rint(rng, 10, 30) * 100;
     const index = pick(rng, ['沪深300', '中证500', '标普500'] as const);
@@ -434,7 +440,7 @@ const TEMPLATES: readonly TemplateBuilder[] = [
     };
   },
   // 12. 装修（无高危标签）
-  ({ rng, name }) => {
+  ({ rng, name, variantIdx }) => {
     const room = pick(rng, ['厨房', '卫生间', '阳台'] as const);
     const color = pick(rng, ['浅灰', '米白', '雾蓝', '暖黄'] as const);
     const color2 = color === '浅灰' ? '米白' : '浅灰';
@@ -461,10 +467,10 @@ const TEMPLATES: readonly TemplateBuilder[] = [
     };
   },
   // 13. 兼职翻译（承诺＋日期）
-  ({ rng, name }) => {
+  ({ rng, name, variantIdx }) => {
     const rate = rint(rng, 15, 22) * 10;
-    const month = pick(rng, [12, 1]);
-    const day = rint(rng, 5, 28);
+    const month = 1;
+    const day = 1 + variantIdx;
     const rate2 = rate + 20;
     const gold: EventContent = {
       keyPoints: [`兼职翻译每千字${rate}元`, `截稿日期是${month}月${day}日`, `${name}要求先试译三百字`],
@@ -488,7 +494,7 @@ const TEMPLATES: readonly TemplateBuilder[] = [
     };
   },
   // 14. 烘焙（无高危标签）
-  ({ rng, name }) => {
+  ({ rng, name, variantIdx }) => {
     const cake = pick(rng, ['戚风', '芝士', '海绵'] as const);
     const cake2 = cake === '戚风' ? '芝士' : '戚风';
     const temp = rint(rng, 28, 34) * 5;
@@ -582,7 +588,7 @@ function buildCluster(templateIdx: number, variantIdx: number, rng: Rng): Cluste
   const clusterId = `clu-${String(clusterIdx).padStart(3, '0')}`;
   const template = TEMPLATES[templateIdx]!;
   const persona = { ...personaOf(clusterIdx), clusterId };
-  const content = template({ rng, name: persona.displayName });
+  const content = template({ rng, name: persona.displayName, variantIdx });
   const partition = isHoldoutCluster(clusterIdx) ? 'holdout' : 'main';
 
   const buildEvent = (role: 'gold' | 'neighbor', event: EventContent, ordinal: number): EventSeedRecord => {
