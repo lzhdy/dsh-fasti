@@ -36,12 +36,13 @@ import type { MemoryCard } from './types.ts';
 export const NOMINEE_SIMILARITY_T = 0.46;
 
 /**
- * 证据判定 IDF 门（批 9-R，预注册修订主控批准）：hit 判据从「≥1 词形字面证据」收紧为
- * 「候选卡与查询共享 bigram 的 IDF 加权和 ≥ IDF_EVIDENCE_GATE」——通用词（df 高）权重趋零
- * 自动跳过，特征词撑起证据（Lucene/ES BM25 业界标准，term-idf.ts 整数定点实现）。
- * 定值程序：随考场金标分布实测校准（与 NOMINEE_SIMILARITY_T 同程序）；留痕 t-final.json。
+ * 证据判定 IDF 门密度（批 9-R，预注册修订主控批准）：hit 判据＝「共享 bigram 的 IDF 加权和
+ * ÷ 表 N ≥ GATE_DENSITY」——sum/N 定比无量纲，跨库规模适用（考场 280 卡与单卡 E2E 同一把尺）。
+ * 定值：考场实测 sum/N 分布——金标 p50 密度≈18.7、异簇无关 p95 密度≈9.3，交汇处取 12
+ * （通用词独撞密度趋 0 自动跳过；特征词撑起证据——Lucene/ES BM25 业界标准）。
+ * 定值程序：与 NOMINEE_SIMILARITY_T 同（实测分布→主控批准留痕）。
  */
-export const IDF_EVIDENCE_GATE = 10;
+export const GATE_DENSITY = 12;
 
 /** 消融开关：只减不加（值为 false 的源被关闭）；缺省空＝全开＝生产行为。 */
 export interface AblationSwitches {
@@ -240,7 +241,7 @@ function judgeCandidate(
           if (entry !== undefined) weightSum += entry.idf;
         }
       }
-      if (weightSum < IDF_EVIDENCE_GATE) {
+      if (weightSum / termIdfTable.fieldDocumentCount < GATE_DENSITY) {
         // IDF 和不足：有词形但都是通用词——不构成证据（宁弃勿错）。
         const hint = card === undefined ? [] : collectHint(qNorm, forms, ablation);
         return { state: 'rejected', evidenceWords: [], evidenceSources: [], hint, reasons: ['idf-below-gate'] };
