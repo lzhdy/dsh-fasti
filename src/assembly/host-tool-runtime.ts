@@ -30,6 +30,13 @@ import type {
   ShadowSink,
 } from './memory-tools.ts';
 
+// 批 6：信封 v2 白名单字段面透传给宿主（批 7 L6 从此处取类型，不 reverse import memory）。
+// 旧 GatedSearchView 兼容字段（status/cards/serialMap/reason）由 MemorySearchEnvelope 超集承载，
+// adapters 零改动消费——旧类型批 8 清理。
+export type {
+  MemorySearchEnvelope, ResultCard, NomineeView, EpisodeSummary, EnvelopeVerdict,
+} from './index.ts';
+
 /** 打开装配工厂所需的宿主无关入参。 */
 export interface OpenAssembledMemoryToolsInput {
   /** 记忆索引目录（.../projection/memory-index），由宿主用其路径门面拼好后传入。 */

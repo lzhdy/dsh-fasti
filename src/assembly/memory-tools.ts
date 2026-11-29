@@ -20,9 +20,10 @@
 
 import { UnavailableError } from '../core/errors.ts';
 import { normalizeLexicalText } from '../memory/lexical.ts';
-import { humanTimeLabel, memoryStrength } from '../memory/lexical.ts';
 import { resolveSerials } from '../memory/serial.ts';
-import { runGatedSearch } from './index.ts';
+import { runGatedSearch, toEnvelope, MAX_EPISODE_VARIANTS } from './index.ts';
+import type { MemorySearchEnvelope, EpisodeSummary, EpisodeInput } from './index.ts';
+import type { TwoStageOutcome } from '../memory/search.ts';
 import type {
   CountScope,
   GatedSearchOutcome,
@@ -127,7 +128,8 @@ export interface ResolvedPointers {
 }
 
 export interface MemoryTools {
-  gatedSearch(input: { text: string; limit?: number }): Promise<GatedSearchView>;
+  /** 批 6：新信封 v2（含 verdict/payload/evidence/diagnostics）；入参加变体情节协议。 */
+  gatedSearch(input: EpisodeInput): Promise<MemorySearchEnvelope>;
   getCardsByAnchor(experienceId: string): MemoryCard[];
   resolvePointer(input: { serials: readonly number[]; serialMap: SerialMap }): ResolvedPointers;
   addMissAlias(input: { term: string; cardId: string }): AddMissAliasView;
@@ -154,32 +156,88 @@ function parseStringArray(json: string): readonly string[] {
   return Array.isArray(parsed) ? (parsed as string[]) : [];
 }
 
-/** 门结果 → 安全 DTO（逐字段白名单投影；#129 附排序可见性字段）。 */
-function toGateView(outcome: GatedSearchOutcome, atMs: number): GatedSearchView {
-  const serialOf = new Map<string, number>();
-  for (const [serial, cardId] of outcome.serialMap) {
-    serialOf.set(cardId, serial);
+/** 变体规范化去重（预注册 §3.2 M-3）：NFKC 同规约，原查询恒第一顺位，同形变体剔除。 */
+export function normalizeVariants(
+  text: string,
+  variants: readonly string[] | undefined,
+): { readonly queries: readonly string[]; readonly truncated: boolean; readonly variantCount: number } {
+  if (variants === undefined || variants.length === 0) {
+    return { queries: [text], truncated: false, variantCount: 0 };
   }
-  const cards: GatedCardView[] = outcome.accepted.map((gated) => ({
-    cardId: gated.card.cardId,
-    serial: serialOf.get(gated.card.cardId) ?? 0,
-    anchorIds: parseStringArray(gated.card.anchorJson),
-    keypointWords: parseStringArray(gated.card.keypointWordsJson),
-    gateReasons: [...gated.gateReasons],
-    occurredMs: gated.card.occurredMs,
-    timeLabel: humanTimeLabel(gated.card.occurredMs, atMs),
-    strength: memoryStrength(gated.card, atMs),
-    hitCount: gated.card.hitCount,
-    // v1 冻结路径 gated.slot 恒 undefined：原样透传缺省，不代盖 ranked（零漂移，见 G5-4）。
-    ...(gated.slot === undefined ? {} : { slot: gated.slot }),
-  }));
+  // 裁-A：截断前 5＋显影（不拒绝）。
+  const capped = variants.filter((_, i) => i < MAX_EPISODE_VARIANTS);
+  const truncated = variants.length > MAX_EPISODE_VARIANTS;
+  const seen = new Set<string>([normalizeLexicalText(text)]);
+  const queries: string[] = [text]; // 原查询恒第一顺位，不被变体替换。
+  for (const v of capped) {
+    const norm = normalizeLexicalText(v);
+    if (norm === '' || seen.has(norm)) continue;
+    seen.add(norm);
+    queries.push(v);
+  }
+  return { queries, truncated, variantCount: capped.length };
+}
+
+/** 情节级候选合并（预注册 §3.2 M-3）：hit 并集证据合并、nominee 同卡取最高分、rejected 计数。 */
+function mergeOutcomes(
+  base: TwoStageOutcome,
+  next: TwoStageOutcome,
+): TwoStageOutcome {
+  const acceptedMap = new Map(base.accepted.map((a) => [a.card.cardId, a]));
+  for (const a of next.accepted) {
+    const prev = acceptedMap.get(a.card.cardId);
+    if (prev === undefined) {
+      acceptedMap.set(a.card.cardId, a);
+    } else {
+      acceptedMap.set(a.card.cardId, {
+        ...prev,
+        evidenceWords: [...new Set([...prev.evidenceWords, ...a.evidenceWords])],
+        evidenceSources: [...new Set([...prev.evidenceSources, ...a.evidenceSources])],
+      });
+    }
+  }
+  const nomineeMap = new Map(base.nominees.map((n) => [n.card.cardId, n]));
+  for (const n of next.nominees) {
+    const prev = nomineeMap.get(n.card.cardId);
+    if (prev === undefined || n.vectorScore > prev.vectorScore) nomineeMap.set(n.card.cardId, n);
+  }
+  const candidatesMap = new Map(base.candidates.map((c) => [c.cardId, c]));
+  for (const c of next.candidates) {
+    const prev = candidatesMap.get(c.cardId);
+    if (prev === undefined) {
+      candidatesMap.set(c.cardId, c);
+    } else {
+      candidatesMap.set(c.cardId, {
+        ...prev,
+        sources: [...new Set([...prev.sources, ...c.sources])].sort() as ('fts' | 'vector')[],
+      });
+    }
+  }
+  const accepted = [...acceptedMap.values()].sort((a, b) =>
+    a.card.cardId < b.card.cardId ? -1 : a.card.cardId > b.card.cardId ? 1 : 0,
+  );
+  const nominees = [...nomineeMap.values()].sort((a, b) =>
+    b.vectorScore !== a.vectorScore
+      ? b.vectorScore - a.vectorScore
+      : a.card.cardId < b.card.cardId ? -1 : a.card.cardId > b.card.cardId ? 1 : 0,
+  );
+  const rejected = [...base.rejected, ...next.rejected];
+  const candidates = [...candidatesMap.values()].sort((a, b) =>
+    a.cardId < b.cardId ? -1 : a.cardId > b.cardId ? 1 : 0,
+  );
+  const status = accepted.length > 0 ? 'hit' : nominees.length > 0 ? 'nominee'
+    : rejected.length > 0 ? 'abstain' : 'no-match';
   return {
-    status: outcome.status,
-    cards,
-    candidateTotal: outcome.candidateCount,
-    ...(outcome.reason === undefined ? {} : { reason: outcome.reason }),
-    serialMap: outcome.serialMap,
-    ...(outcome.slots === undefined ? {} : { slots: outcome.slots }),
+    status,
+    reason: status === 'abstain' ? 'all-rejected' : status === 'no-match' ? 'no-candidates' : null,
+    candidates,
+    accepted,
+    nominees,
+    rejected,
+    candidateTotal: candidates.length,
+    vectorPathUsed: base.vectorPathUsed || next.vectorPathUsed,
+    ablationApplied: base.ablationApplied,
+    timeWindow: base.timeWindow,
   };
 }
 
@@ -187,8 +245,25 @@ function toGateView(outcome: GatedSearchOutcome, atMs: number): GatedSearchView 
  * shadow 态对外空信封（7.2 形状定死）：observing + 空卡 + 空序号表；
  * 不携带 source 键或任何候选，reason 留空。门档位不写进工具 description（#153），模型只凭信封判读。
  */
-function observingView(): GatedSearchView {
-  return { status: 'observing', cards: [], candidateTotal: 0, serialMap: new Map<number, string>() };
+function observingView(atMs: number, channel: string): MemorySearchEnvelope {
+  // shadow 对外空信封：status='observing'（旧纪律，批 7 宿主侧隐形），新信封字段全在场且空。
+  return {
+    verdict: 'empty_no_match',
+    summary: '影子态：不对外返回候选。',
+    as_of: new Date(atMs + 8 * 3600 * 1000).toISOString().replace('Z', '+08:00'),
+    queryInterpretation: '影子态回显省略。',
+    payload: {
+      results: [], nominees: [], truncated: false, hasMore: false, total: 0,
+      candidateTotal: 0, nomineesNotTruncated: true,
+    },
+    evidence: { vectorGeometryConsistent: false, ftsCandidates: 0, timeWindowApplied: false, ledger: 'recorded' },
+    next_step: { action: 'stop', hint: '影子态无召回结果。' },
+    trace_id: `tr_${atMs.toString(36)}_shadow`,
+    channel,
+    status: 'observing',
+    cards: [],
+    serialMap: new Map<number, string>(),
+  };
 }
 
 /**
@@ -214,16 +289,17 @@ export async function observeShadowOnce(
   }
   try {
     const query: RuntimeSearchQuery = { text, atMs };
-    const outcome = await runGatedSearch(deps.handle, query, limit);
+    const { outcome } = await runGatedSearch(deps.handle, query, limit);
     // 只传规范化词面；哈希与落盘归 memory 侧窄原语，装配层不持有哈希口径、也不接触文件系统。
     const fact: ShadowFact = {
       termNorm: normalizeLexicalText(text),
-      // 口径：门过滤前全集长度（截断只作用于 accepted，见 gate.applyGate）。
-      candidateCount: outcome.candidateCount,
+      // 口径：捞路候选全集（candidateTotal；信封 results 截断不影响）。
+      candidateCount: outcome.candidateTotal,
       countScope: 'gated-full',
-      gatedStatus: outcome.status,
+      // 旧 ShadowFact 的 GatedStatus 联合：两段式 status 映射（abstain 保持，nominee→no-match 形态）。
+      gatedStatus: outcome.status === 'abstain' ? 'abstain' : outcome.status === 'no-match' ? 'no-match' : 'hit',
       acceptedCount: outcome.accepted.length,
-      rejectedReasonCodes: outcome.rejected.flatMap((gated) => gated.gateReasons),
+      rejectedReasonCodes: outcome.rejected.flatMap((r) => [...r.reasons]),
       atMs,
     };
     deps.sink.record(fact);
@@ -275,9 +351,14 @@ export function createMemoryTools(deps: CreateMemoryToolsDeps): MemoryTools {
     return deps.handle;
   };
 
+  // #130 情节级采用去重集：同情节同锚点至多 +1（§2.3 P7）；每次 gatedSearch 整体清空。
+  // 桥接层 adapters 也有同款去重集（本批不碰 adapters），此处为 assembly 内核自证口径。
+  let countedAnchors = new Set<string>();
+
   return {
-    async gatedSearch(input: { text: string; limit?: number }): Promise<GatedSearchView> {
+    async gatedSearch(input: EpisodeInput): Promise<MemorySearchEnvelope> {
       const atMs = deps.now();
+      const channel = input.channel ?? deps.missChannel;
 
       // off 态工具在接线层即不注册；内核兜底 fail-closed，绝不构造任何候选返回。
       if (deps.mode === 'off') {
@@ -287,18 +368,58 @@ export function createMemoryTools(deps: CreateMemoryToolsDeps): MemoryTools {
       // shadow：对外恒定 observing 空信封；内部空跑分流门并旁路写观测（窄柄缺失则只回空信封）。
       if (deps.mode === 'shadow') {
         await observeShadowOnce(deps, input.text, atMs, input.limit);
-        return observingView();
+        return observingView(atMs, channel);
       }
 
-      // on：门控检索是唯一召回路径。
+      // on：门控检索是唯一召回路径；开启新情节 → 采用去重集清空。
       const handle = requireHandle();
-      const outcome = await runGatedSearch(handle, { text: input.text, atMs }, input.limit);
-      // #115 E.5：abstain／no-match 且词面非空即留落空案底；hit 不登记，失败不冒泡。
-      // #117 N-1：门裁决状态原样透传（outcome.status 此刻恰是 'no-match'|'abstain'），分拣缺口类型。
-      if (outcome.status === 'abstain' || outcome.status === 'no-match') {
+      countedAnchors = new Set();
+      const normalized = normalizeVariants(input.text, input.variants);
+      const episodeBase: { variantCount: number; variantsTruncated: boolean } | undefined =
+        input.variants === undefined
+          ? undefined
+          : { variantCount: normalized.variantCount, variantsTruncated: normalized.truncated };
+
+      // 变体逐个检索；除最后一个外均 skipLedger（情节级统一记一条，M-3）。
+      let merged: TwoStageOutcome | null = null;
+      const failedVariants: string[] = [];
+      let ftsCandidates = 0;
+      let vectorPathUsed = false;
+      for (const [i, q] of normalized.queries.entries()) {
+        const skipLedger = normalized.queries.length > 1 && i < normalized.queries.length - 1;
+        const { outcome } = await runGatedSearch(handle, {
+          text: q, atMs, channel,
+          skipLedger,
+          ...(input.ablation === undefined ? {} : { ablation: input.ablation }),
+        }, input.limit);
+        if (outcome.accepted.length === 0) failedVariants.push(q);
+        ftsCandidates += outcome.candidates.filter((c) => c.sources.includes('fts')).length;
+        vectorPathUsed = vectorPathUsed || outcome.vectorPathUsed;
+        merged = merged === null ? outcome : mergeOutcomes(merged, outcome);
+      }
+      const outcome = merged as TwoStageOutcome;
+
+      // 情节级一次 miss（终态 no-match/abstain；nominee/hit 不记）。
+      // 单查询（无变体）时 runtime 已记，此处不重复——只多变体情节统一记一条。
+      if (episodeBase !== undefined && (outcome.status === 'no-match' || outcome.status === 'abstain')) {
         recordMissOrSwallow(handle, deps.missChannel, input.text, atMs, outcome.status);
       }
-      return toGateView(outcome, atMs);
+      const episode: EpisodeSummary | undefined = episodeBase === undefined
+        ? undefined
+        : { ...episodeBase, failedVariants };
+
+      const finalEnvelope = toEnvelope({
+        outcome: { ...outcome, vectorPathUsed },
+        text: input.text,
+        atMs,
+        channel,
+        vectorPathReason: vectorPathUsed ? null : '向量路不可用（端口缺失/指纹过期/依赖不可用），本次按纯字面执行',
+        ftsCandidates,
+        ledger: episode === undefined ? 'recorded' : 'skipped-episode',
+        ...(input.limit === undefined ? {} : { limit: input.limit }),
+        ...(episode === undefined ? {} : { episode }),
+      });
+      return finalEnvelope;
     },
 
     getCardsByAnchor(experienceId: string): MemoryCard[] {
@@ -332,6 +453,11 @@ export function createMemoryTools(deps: CreateMemoryToolsDeps): MemoryTools {
       }
       const handle = requireHandle();
       const atMs = deps.now();
+      // 情节级去重：同情节同锚点至多 +1（§2.3 P7）；重复调用返回 matchedCards=0 空结果。
+      if (countedAnchors.has(input.anchorId)) {
+        return { ok: true, anchorId: input.anchorId, atMs, matchedCards: 0, adopted: [], rejected: [] };
+      }
+      countedAnchors.add(input.anchorId);
       // 读柄只回 active 卡（store 侧 SQL 已定 status='active'）；映不回任何卡即零张可计数。
       const cards = handle.getCardsByAnchor(input.anchorId);
       const adopted: Array<{ cardId: string; hitCount: number; lastHitMs: number }> = [];

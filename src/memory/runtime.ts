@@ -18,6 +18,9 @@ import { SchemaError, UnavailableError } from '../core/errors.ts';
 import { emitUnits, ftsOrExprOf, normalizeBigramText } from './bigram.ts';
 import type { EmbeddingPort } from './embedding-port.ts';
 import { EmbeddingUnavailableError } from './embedding-port.ts';
+import path from 'node:path';
+import { buildAdoptionRecord, foldAdoptions } from './adoption.ts';
+import { openAdoptionStore } from './adoption-store.ts';
 import { MISS_RETENTION_TMP_POLICY } from './miss-retention.ts';
 import { missSentinelMessage } from './miss-sentinel.ts';
 import { openMemoryRuntimeBackend } from './store.ts';
@@ -64,6 +67,8 @@ export interface RuntimeSearchQuery {
   readonly channel?: string;
   /** 消融开关（批 9 协议；只减不加，缺省全开＝生产行为）。 */
   readonly ablation?: AblationSwitches;
+  /** 批 6 情节协议：true=跳过本查询的漏召台账写入（情节级统一记一条，§2.3）。 */
+  readonly skipLedger?: boolean;
 }
 
 /** 窄柄卡写入参：无 sensitive 键（N4/N14，不可表达）。 */
@@ -311,6 +316,9 @@ export function openMemoryRuntime(
       for (const id of allIds) {
         const card = reader.getCard(id);
         if (card === null) continue;
+        // §2.2a（缺口⑥）：只收 active 卡——invalid/superseded 是决策回放留库产物，
+        // 被 FTS/向量捞到当 hit 即「把旧说当现状」（12.8.1 记忆类最大风险）。
+        if (card.status !== 'active') continue;
         cards.set(id, card);
         wordForms.set(id, reader.getCardWordForms(id));
       }
@@ -334,7 +342,8 @@ export function openMemoryRuntime(
       });
 
       // ── 反哺·漏召台账（nominee 零写入；no-match/abstain 两态分记）──
-      if (outcome.status === 'no-match' || outcome.status === 'abstain') {
+      // skipLedger=true（批 6 情节协议）：变体逐查询跳过，情节级由装配层统一记一条。
+      if (query.skipLedger !== true && (outcome.status === 'no-match' || outcome.status === 'abstain')) {
         const writer = backend.writer;
         if (writer !== null) {
           const termNorm = normalizeBigramText(query.text);
@@ -358,7 +367,7 @@ export function openMemoryRuntime(
     },
 
     addMissAlias(_input: RuntimeAddMissAliasInput): ApplyMissAliasOutcome {
-      return notWired('漏召回填别名（#120 二期，批 6）');
+      return notWired('漏召回填别名（#120 未拍板，维持不可用）');
     },
 
     recordMiss(input: MissObservationInput): void {
@@ -366,15 +375,36 @@ export function openMemoryRuntime(
     },
 
     recordShadowObservation(_input: ShadowObservationInput): RecordShadowOutcome {
-      return notWired('旧检索影子观测（批 3 影子词日志取代）');
+      return notWired('旧检索影子观测已被批 3 影子词日志取代——永久退役，接口删除归批 8');
     },
 
-    recordAnchorAdoption(_input: { readonly cardId: string; readonly atMs: number }): RecordAnchorAdoptionHandleOutcome {
-      return notWired('采用计数实时回写（#130，批 6）');
+    recordAnchorAdoption(input: { readonly cardId: string; readonly atMs: number }): RecordAnchorAdoptionHandleOutcome {
+      // #130 采用回写：append-only 账本（hit_count/last_hit_ms 由 builder replayAdoptions 投影，
+      // 运行期不实时改卡列——contentHash 取卡当前值做账实锚定）。
+      requireWriter();
+      const card = backend.reader.getCard(input.cardId);
+      if (card === null || card.status !== 'active') {
+        return { ok: false, cardId: input.cardId, reason: 'card-not-found-or-not-active' };
+      }
+      const record = buildAdoptionRecord({
+        cardId: input.cardId,
+        atMs: input.atMs,
+        contentHash: card.contentHash,
+      });
+      openAdoptionStore(path.resolve(paths.indexDir)).append(record);
+      const folded = foldAdoptions(openAdoptionStore(path.resolve(paths.indexDir)).read());
+      const item = folded.get(input.cardId);
+      return {
+        ok: true,
+        cardId: input.cardId,
+        hitCount: item?.hitCount ?? 1,
+        lastHitMs: item?.lastHitMs ?? input.atMs,
+        record,
+      };
     },
 
     async drainProjection(_budgetMs: number): Promise<DrainRoundReport> {
-      return notWired('drain 建卡编排（批 2/5 重造）');
+      return notWired('运行期建卡编排归远期（重建靠离线 CLI——A3「抄本可整体丢弃重建」机制）');
     },
 
     listCardsForObservation(options?: { readonly limit?: number; readonly offset?: number }) {

@@ -5,92 +5,354 @@
  *  1. 对 src/memory 的**值依赖**仅可命名引用白名单符号：
  *     runtime.openMemoryRuntime；gate.applyGate/normalizeLexicalText；
  *     serial.buildSerialMap/resolveSerials/isSerialRefusable。import type 编译擦除、不受此限。
- *  2. 不 import node:fs/node:sqlite，也不 new DatabaseSync：本层不持有任何文件句柄/数据库连接，
+ *  2. 不 import node:fs/node:sqlite，也不 new DatabaseSync：本层不持有任何文件句柄/数据库连接；
  *     所有 IO 都经注入的窄柄发生（N1，宿主唯一经 openMemoryRuntime 取得句柄）。
  *  3. 不在门裁决前对候选数组 .slice/.splice（N11 防线③）；top-k 只原样下传给 applyGate，
  *     由门在“过滤完成后”截断，绝不用弱尾凑数。
  *  4. 依赖单向：src/memory 不得反向 import 本目录（memory-to-assembly 探针标红）。
  *
- * 本模块只放纯编排：拿到调用方注入的窄柄与查询，取未截断全集后交布尔门裁决。
- * 句柄生命周期（打开/关闭/effect 绑定）属 WP4 宿主协议，不在本模块自开。
+ * L4 批 6：runGatedSearch 从批 1 占位改接批 5 TwoStageOutcome → 信封 v2（正本第 12 章标准输出契约）：
+ * verdict 受控词表（裁-Ⅴ）／summary/as_of/next_step/trace_id/evidence/diagnostics／
+ * 截断仪表盘（12.6.3）／nominee 零写入／变体情节协议（预注册 §3.2 M-3）。
+ *
+ * 呈现纪律三条：#153 状态靠信封结构表达（verdict/payload.nominees 是结构字段非话术）；
+ * M6 禁列在信封层延续（不回显正文/内部列名/查询原文）；nominee 零写入延续。
+ *
+ * 信封类型含四个兼容字段（status/cards/serialMap/reason，旧 GatedSearchView 超集）——
+ * 批 7 L6 透传前 adapters 消费旧字段，本批不碰 adapters（施工单 §5-6）；旧类型批 8 清理。
  */
 
-import { normalizeLexicalText } from '../memory/lexical.ts';
-import { TIME_ASSET_VERSIONS } from '../memory/time-lexicon.ts';
 import { UnavailableError } from '../core/errors.ts';
-import { resolveTimeConstraint } from '../memory/time-resolve.ts';
-import type { GatedSearchOutcome, TimeAnchor } from '../memory/types.ts';
+import { normalizeLexicalText, humanTimeLabel } from '../memory/lexical.ts';
 import type { RuntimeMemoryHandle, RuntimeSearchQuery } from '../memory/runtime.ts';
+import type { TwoStageOutcome, AcceptedCard, NomineeCard } from '../memory/search.ts';
+import type { MemoryCard, SerialMap } from '../memory/types.ts';
 
-/**
- * 组时间锚点（#127）：装配层是全栈唯一供给 Anchor 的地方。
- * 首期字面量唯一值 Asia/Shanghai（UTC+8 无夏令时）、周一开篇；时刻取自窄查询注入的 atMs，
- * 本函数不读系统时钟。资产版本三元组进 replayKey，词表/文法/policy 任一升版都会改变重放键。
- */
-function buildTimeAnchor(atMs: number): TimeAnchor {
-  return {
-    epochMs: atMs,
-    zoneId: 'Asia/Shanghai',
-    weekStartsOn: 1,
-    assets: TIME_ASSET_VERSIONS,
-  };
+// ── 信封 v2 类型（正本 12.4 标准输出契约）─────────────────────────────────
+
+export type EnvelopeVerdict = 'found' | 'found_with_caveat' | 'empty_no_match' | 'empty_query_weak';
+export type NextStepAction = 'drill' | 'rephrase' | 'confirm_nominee' | 'stop';
+export type Remedy = 'use_alternative' | 'retry_with_params' | 'wait_and_poll' | 'needs_user';
+
+export interface ResultCard {
+  readonly cardId: string;
+  readonly status: 'active';
+  readonly gist: string | null;
+  readonly drillRequired: boolean;
+  readonly evidenceWords: readonly string[];
+  readonly evidenceSources: readonly string[];
+  readonly occurredMs: number;
+  readonly timeLabel: string;
+  readonly herMarked: boolean;
+  readonly vectorScore: number | null;
 }
 
-/**
- * 单次门控检索 accepted 条数硬顶（#172）。
- *
- * 取 20：召回信封是白名单轻量字段（不含长正文），20 条远低于任何模型的上下文压力，
- * 同时挡住「模型传 1e9 / 负数」这类越界值把排序结果整份搬出。
- */
-export const MAX_GATED_SEARCH_LIMIT = 20;
+export interface NomineeView {
+  readonly cardId: string;
+  readonly status: 'active';
+  readonly gist: string | null;
+  readonly drillRequired: boolean;
+  readonly vectorScore: number;
+  readonly nominee: true;
+  readonly evidenceHint: readonly string[];
+}
 
-/**
- * 门控检索 limit 归一（纯函数，#172）。
- *
- * 问题事实：`applyGate` 直接 `accepted.slice(0, limit)`，于是
- *  - 负值 → `slice(0, -1)` 反向裁掉末尾（本该「少给」却多给）；
- *  - 0 → 空结果（模型一条都拿不到）；
- *  - 超大值 / Infinity 无护栏。
- *
- * 归一放在**装配边界**（本函数），不改进 gate 纯函数：门内语义与冻结测试零漂移。
- * `undefined` 必须原样返回 —— v1 缺省「保留全部过门卡」是既有契约。
- */
+export interface EpisodeSummary {
+  readonly variantCount: number;
+  readonly variantsTruncated: boolean;
+  readonly failedVariants: readonly string[];
+}
+
+export interface MemorySearchEnvelope {
+  readonly verdict: EnvelopeVerdict;
+  readonly summary: string;
+  readonly as_of: string;
+  readonly queryInterpretation: string;
+  readonly payload: {
+    readonly results: readonly ResultCard[];
+    readonly nominees: readonly NomineeView[];
+    readonly truncated: boolean;
+    readonly hasMore: boolean;
+    readonly total: number;
+    readonly candidateTotal: number;
+    readonly nomineesNotTruncated: true;
+  };
+  readonly evidence: {
+    readonly vectorGeometryConsistent: boolean;
+    readonly ftsCandidates: number;
+    readonly timeWindowApplied: boolean;
+    readonly ledger: 'recorded' | 'skipped-episode';
+  };
+  readonly next_step: { readonly action: NextStepAction; readonly hint: string };
+  readonly diagnostics?: {
+    readonly degraded: true;
+    readonly vectorPathReason: string;
+    readonly remedy: Remedy;
+  };
+  readonly episode?: EpisodeSummary;
+  readonly trace_id: string;
+  readonly channel: string;
+  // ── 兼容字段（批 7 前 adapters 消费；旧 GatedSearchView 超集）──
+  /** on 态=verdict 同值；shadow 态='observing'（旧 DTO 定死，批 7 宿主侧隐形）。 */
+  readonly status: EnvelopeVerdict | 'observing';
+  readonly cards: readonly ResultCard[];
+  readonly serialMap: SerialMap;
+  readonly reason?: string;
+}
+
+/** 变体情节协议入参（预注册 §3.2 M-3；assembly 层聚合，runtime 逐查询调用）。 */
+export interface EpisodeInput {
+  readonly text: string;
+  readonly variants?: readonly string[];
+  readonly limit?: number;
+  readonly ablation?: RuntimeSearchQuery['ablation'];
+  readonly channel?: string;
+}
+
+// ── 常量 ──────────────────────────────────────────────────────────────────
+
+export const MAX_GATED_SEARCH_LIMIT = 20;
+/** 变体上限（预注册 §3.2 M-3；裁-A：截断前 5＋显影，不拒绝）。 */
+export const MAX_EPISODE_VARIANTS = 5;
+
 export function normalizeGatedSearchLimit(limit?: number): number | undefined {
-  if (limit === undefined || !Number.isFinite(limit)) {
-    return undefined;
-  }
+  if (limit === undefined || !Number.isFinite(limit)) return undefined;
   const truncated = Math.trunc(limit);
-  if (truncated < 1) {
-    return 1;
-  }
+  if (truncated < 1) return 1;
   return Math.min(truncated, MAX_GATED_SEARCH_LIMIT);
 }
 
+// ── 纯映射函数 ────────────────────────────────────────────────────────────
+
+/** verdict 映射（裁-Ⅴ；受控词表复用不新增）。 */
+export function verdictOf(outcome: TwoStageOutcome): EnvelopeVerdict {
+  switch (outcome.status) {
+    case 'hit': return 'found';
+    case 'nominee': return 'found_with_caveat';
+    case 'abstain': return 'empty_query_weak';
+    case 'no-match': return outcome.reason === 'empty-query' ? 'empty_query_weak' : 'empty_no_match';
+  }
+}
+
+/** ISO-8601 东八区时间戳（atMs 注入，无系统时钟；+08:00 固定偏移，无夏令时）。 */
+export function asOfOf(atMs: number): string {
+  return new Date(atMs + 8 * 3600 * 1000).toISOString().replace('Z', '+08:00');
+}
+
+/** 一句话事实摘要（只陈述可机判事实，不替她下真伪终判——12.4(2)/T2）。 */
+export function summaryOf(outcome: TwoStageOutcome, verdict: EnvelopeVerdict): string {
+  const n = outcome.accepted.length;
+  const nomineeN = outcome.nominees.length;
+  if (verdict === 'found') {
+    return `找到 ${n} 条相关记忆（候选 ${outcome.candidateTotal} 条）。`;
+  }
+  if (verdict === 'found_with_caveat') {
+    return `找到 ${n} 条记忆，另有 ${nomineeN} 条语义相近但未确认的候选。`;
+  }
+  if (verdict === 'empty_no_match') {
+    return `未找到相关记忆（候选 ${outcome.candidateTotal} 条均不合格）。`;
+  }
+  return outcome.reason === 'empty-query'
+    ? '查询为空，未执行检索。'
+    : `未找到可提交的记忆（${outcome.rejected.length} 条候选被拒，可尝试改写说法）。`;
+}
+
+/** 回显理解（12.5.3）：查询词/时间窗/变体的"实际理解成了什么"人话复述。 */
+export function queryInterpretationOf(
+  text: string,
+  outcome: TwoStageOutcome,
+  variantCount = 0,
+): string {
+  const parts: string[] = [];
+  const norm = normalizeLexicalText(text);
+  if (norm === '') {
+    parts.push('查询词为空');
+  } else {
+    parts.push(`理解为：找与『${norm}』相关的记忆`);
+  }
+  if (variantCount > 0) parts.push(`并行比对了 ${variantCount} 个改写说法`);
+  if (outcome.timeWindow !== null) {
+    parts.push(`限定了时间窗 ${new Date(outcome.timeWindow[0]).toISOString()} 至 ${new Date(outcome.timeWindow[1]).toISOString()}`);
+  }
+  return `${parts.join('；')}。`;
+}
+
+/** next_step（机读枚举＋一句人话，12.4(2)）。 */
+export function nextStepOf(outcome: TwoStageOutcome): { action: NextStepAction; hint: string } {
+  if (outcome.status === 'nominee') {
+    return { action: 'confirm_nominee', hint: '有语义相近的未确认候选，请确认是否是要找的内容。' };
+  }
+  if (outcome.status === 'hit') {
+    return { action: 'drill', hint: '可用返回的 cardId 下钻原文。' };
+  }
+  if (outcome.status === 'abstain') {
+    return { action: 'rephrase', hint: '候选沾边但被拒，建议改写说法后再查。' };
+  }
+  return outcome.reason === 'empty-query'
+    ? { action: 'stop', hint: '查询为空，无需重试。' }
+    : { action: 'rephrase', hint: '未找到相关记忆，建议换个说法。' };
+}
+
+/** AcceptedCard → ResultCard（纯白名单投影；herMarked=her 源证据）。 */
+export function resultCardOf(a: AcceptedCard, atMs: number): ResultCard {
+  return {
+    cardId: a.card.cardId,
+    status: 'active',
+    gist: a.card.gist,
+    drillRequired: a.card.drillRequired === 1,
+    evidenceWords: [...a.evidenceWords],
+    evidenceSources: [...a.evidenceSources],
+    occurredMs: a.card.occurredMs,
+    timeLabel: humanTimeLabel(a.card.occurredMs, atMs),
+    herMarked: a.evidenceSources.includes('her'),
+    vectorScore: a.vectorScore,
+  };
+}
+
+/** NomineeCard → NomineeView（纯白名单投影；确认前零写入）。 */
+export function nomineeViewOf(n: NomineeCard): NomineeView {
+  return {
+    cardId: n.card.cardId,
+    status: 'active',
+    gist: n.card.gist,
+    drillRequired: n.card.drillRequired === 1,
+    vectorScore: n.vectorScore,
+    nominee: true,
+    evidenceHint: [...n.evidenceHint],
+  };
+}
+
+/** trace_id 稳定派生（同输入同 trace；纯函数、不随机——回放器逐字节对账）。 */
+export function traceIdOf(text: string, atMs: number, channel: string): string {
+  // 复用确定性字符串拼接 + 码点哈希（不引 core/hash 的 IO；纯 JS FNV-1a 32 位）。
+  const src = `${channel}\u0000${atMs}\u0000${normalizeLexicalText(text)}`;
+  let h = 0x811c9dc5;
+  for (const ch of src) {
+    h ^= ch.codePointAt(0) ?? 0;
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return `tr_${atMs.toString(36)}_${h.toString(16).padStart(8, '0')}`;
+}
+
+export interface EnvelopeBuildInput {
+  readonly outcome: TwoStageOutcome;
+  readonly text: string;
+  readonly atMs: number;
+  readonly channel: string;
+  readonly vectorPathReason: string | null;
+  readonly ftsCandidates: number;
+  readonly ledger: 'recorded' | 'skipped-episode';
+  readonly limit?: number;
+  readonly episode?: EpisodeSummary;
+  readonly summaryOverride?: string;
+  readonly interpretationOverride?: string;
+}
+
+/** TwoStageOutcome → 信封 v2（纯函数；limit 只投影 results，nominees 不截断）。 */
+export function toEnvelope(input: EnvelopeBuildInput): MemorySearchEnvelope {
+  const { outcome, atMs, channel } = input;
+  const verdict = verdictOf(outcome);
+  const normalizedLimit = normalizeGatedSearchLimit(input.limit);
+  const allResults = outcome.accepted.map((a) => resultCardOf(a, atMs));
+  const results = normalizedLimit === undefined ? allResults : allResults.filter((_, i) => i < normalizedLimit);
+  const truncated = results.length < allResults.length;
+  const total = allResults.length;
+  const nominees = outcome.nominees.map(nomineeViewOf);
+  const asOf = asOfOf(atMs);
+
+  const envelope: MemorySearchEnvelope = {
+    verdict,
+    summary: input.summaryOverride ?? summaryOf(outcome, verdict),
+    as_of: asOf,
+    queryInterpretation: input.interpretationOverride ?? queryInterpretationOf(
+      input.text, outcome, input.episode?.variantCount ?? 0,
+    ),
+    payload: {
+      results,
+      nominees,
+      truncated,
+      hasMore: truncated,
+      total,
+      candidateTotal: outcome.candidateTotal,
+      nomineesNotTruncated: true,
+    },
+    evidence: {
+      vectorGeometryConsistent: outcome.vectorPathUsed,
+      ftsCandidates: input.ftsCandidates,
+      timeWindowApplied: outcome.timeWindow !== null,
+      ledger: input.ledger,
+    },
+    next_step: nextStepOf(outcome),
+    ...(input.vectorPathReason === null
+      ? {}
+      : {
+          diagnostics: {
+            degraded: true as const,
+            vectorPathReason: input.vectorPathReason,
+            remedy: 'use_alternative' as Remedy,
+          },
+        }),
+    ...(input.episode === undefined ? {} : { episode: input.episode }),
+    trace_id: traceIdOf(input.text, atMs, channel),
+    channel,
+    // 兼容字段（批 7 前 adapters 消费）。
+    status: verdict,
+    cards: results,
+    serialMap: buildSerialMap(results),
+    ...(outcome.reason === null ? {} : { reason: outcome.reason }),
+  };
+  return envelope;
+}
+
+/** 请求级私有序号表（1..n → cardId）；批 7 前 adapters 消费，不落库、不跨请求。 */
+function buildSerialMap(cards: readonly ResultCard[]): SerialMap {
+  const map = new Map<number, string>();
+  for (const [i, c] of cards.entries()) map.set(i + 1, c.cardId);
+  return map;
+}
+
+// ── 编排（消费 TwoStageOutcome）──────────────────────────────────────────
+
+export interface RunGatedSearchResult {
+  readonly envelope: MemorySearchEnvelope;
+  readonly outcome: TwoStageOutcome;
+}
+
 /**
- * 门控召回编排（纯函数式，不持有 IO）：
- * 窄柄 searchExplained 返回 limit=undefined 的完整排序全集 → 规范化查询词 → applyGate 逐卡裁决，
- * limit 仅在门内排序完成后生效。装配层不重建/截断候选，杜绝门前进片。
+ * 门控召回编排（纯函数式，不持有 IO）：窄柄 searchExplained 返回完整排序全集 →
+ * 信封 v2 直映（不重排不加工——编排层排序即最终序）＋verdict 映射＋仪表盘。
  *
  * @param handle 调用方（宿主）注入的记忆窄柄；本函数不打开也不关闭它。
- * @param query  无 limit 键的窄查询（RuntimeSearchQuery），任何额外字段在窄柄边界即被丢弃。
- * @param limit  动态 top-k；v1 缺省保留全部过门卡，#129 起 V2 缺省回落 RANK_POLICY.defaultLimit（10）。
- *               #172 起在装配边界归一：非有限数→缺省、<1→1、>MAX_GATED_SEARCH_LIMIT→硬顶。
+ * @param query  窄查询（批 6 增 skipLedger——情节协议支撑）。
+ * @param limit  动态 top-k；作用点=信封 results 投影（nominees 不受限）。
  */
 export async function runGatedSearch(
   handle: RuntimeMemoryHandle,
   query: RuntimeSearchQuery,
   limit?: number,
-): Promise<GatedSearchOutcome> {
-  // L4 批 1 中间态：旧门（gate.ts / rules-v1~v3）已随旧检索栈归档，两段式检索与
-  // 布尔门随批 5 重造。此处**显式抛 UnavailableError**，绝不静默返空伪装成「没有结果」——
-  // 施工单 §5-5 授权检索功能中间态不可用，完工报告须如实写明。
-  // 保留 normalizeGatedSearchLimit 纯函数与 MAX_GATED_SEARCH_LIMIT 常量（装配边界纪律，
-  // 批 5 恢复时直接复用）；入参形状不变，避免 L6 适配器与工具桥编译面破裂。
-  void handle;
-  void query;
-  void limit;
-  await Promise.resolve();
-  throw new UnavailableError(
-    '记忆门控检索中间态不可用：旧检索栈已随 L4 批 1 归档，两段式布尔门随批 5 恢复（施工单 §5-5）',
-  );
+): Promise<RunGatedSearchResult> {
+  const outcome = await handle.searchExplained(query);
+  const envelope = toEnvelope({
+    outcome,
+    text: query.text,
+    atMs: query.atMs,
+    channel: query.channel ?? 'memory-search',
+    vectorPathReason: outcome.vectorPathUsed ? null : '向量路不可用（端口缺失/指纹过期/依赖不可用），本次按纯字面执行',
+    ftsCandidates: outcome.candidates.filter((c) => c.sources.includes('fts')).length,
+    ledger: query.skipLedger === true ? 'skipped-episode' : 'recorded',
+    ...(limit === undefined ? {} : { limit }),
+  });
+  return { envelope, outcome };
 }
+
+/** 单查询形态（无变体）：返回信封 + Outcome，供 memory-tools 工具层消费。 */
+export async function runSingleQuery(
+  handle: RuntimeMemoryHandle,
+  query: RuntimeSearchQuery,
+  limit?: number,
+): Promise<RunGatedSearchResult> {
+  return runGatedSearch(handle, query, limit);
+}
+
+// 兼容层：旧工具层类型引用（批 8 清理前保持 export 不破）。
+export type { GatedSearchOutcome, SerialMap } from '../memory/types.ts';
