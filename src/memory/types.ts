@@ -13,8 +13,8 @@ export type CardType = 'event';
 export type ProbeType = 'gold' | 'decoy' | 'consistency' | 'provenance';
 
 /**
- * L4 批 1：旧 `CURRENT_RULES_VERSION='rules-v1'` 随 rules-v1/v2/v3 几何退役删除
- * （全仓零消费者）。卡几何改由 schema.ts 的独立键 `card_schema='v2'` 与
+ * L4 批 1：旧规则版本常量随三代几何退役删除（全仓零消费者；历史见 git 档案）。
+ * 卡几何改由 schema.ts 的独立键 `card_schema` 与
  * `MEMORY_SCHEMA_VERSION=4` 双重校验；新栈规则版本随批 2 派生层立项时另立。
  */
 
@@ -247,38 +247,6 @@ export interface RankedCard {
 export type SearchResultCard = RankedCard;
 
 /**
- * 召回命中通道（#44 布尔门，S1 联合类型）：
- *  - exact-alias：规范化后与某 active 别名 term_norm 严格等值（sensitive=1 仅此路可达）；
- *  - fts-substring（rules-v1）：unicode61 bigram FTS MATCH 后经 matchesSubstring 精确复核的子串命中；
- *  - fts-overlap（rules-v2，#126）：bigram 单元 OR MATCH 的宽召回重叠命中，不含裁决意味，
- *    是否过门交由 gate v2 反向包含谓词裁定；
- *  - like-fallback：短查询/FTS 失败时的 `%q%` 宽松 LIKE 回退（弱通道）。
- * 同卡多通道命中取并集，门判定按“最强通道”裁决。
- */
-export type MatchKind = 'exact-alias' | 'fts-substring' | 'fts-overlap' | 'like-fallback';
-
-/** 可解释检索结果：在 RankedCard 上附加命中通道与 FTS 复核所用的 cue_text（供布尔门做词边界判定）。 */
-export interface ExplainedRankedCard extends RankedCard {
-  /** 该卡命中的全部通道，按固定优先级排序（exact → fts → like），确定性输出。 */
-  matchKinds: MatchKind[];
-  /**
-   * FTS 复核时读取的 cue_text 库内形（fts 类命中时非空）；门函数入口统一再规范化。
-   * exact/like 路径为 undefined。纯函数门不持库柄，所需文本由检索层在此携带。
-   */
-  cueText?: string;
-  /**
-   * rules-v2 反向包含证据长度（#126）：被查询完整包含的最长线索字段的规范化码点数。
-   * 仅 v2 路径 fts-overlap 命中携带；v1 路径恒 undefined（加字段不删字段，v1 形状零漂移）。
-   */
-  containmentLength?: number;
-  /**
-   * rules-v2 裁决用结构化词面字段（#126）：原文 display_cues＋非敏感活跃别名的未拼接数组，
-   * 供 gate v2 逐字段做反向包含（拼接 cueText 无法可靠还原含空格字段）。仅 v2 路径填充，v1 恒缺省。
-   */
-  lexicalFields?: string[];
-}
-
-/**
  * 布尔门裁决状态（#44；#129 起 V2 语义调整）：
  * hit=至少一卡合格；abstain=有候选但全被拒（仅 rules-v1 路径产出，V2 已并入 no-match）；
  * no-match=无词面候选/空查询/合格集为空。
@@ -322,28 +290,6 @@ export type GateReasonCode =
   | 'conflict-abstain';
 
 /**
- * #130 截窗槽位标记（与 rank.ts SlotTag 同字面量联合，结构同形不互引：types 是无环纯类型基座，
- * rank 单向依赖 types，故此处独立声明联合，靠结构兼容与 gate/rank 测试锁同步）。
- *  - marked：weight>0 的置顶卡；ranked：其余过门卡；explore：8:2 探索位（零采用新卡随机抽出）。
- *
- * #178（P-a）语义收窄：门控路径 `applyGateV2` 已废掉随机探索位，只产出 marked（她的复盘标记，恒置顶）
- * 与 ranked（证据三元组定序），explore 恒 0；`explore` 字面量保留给浏览端口（rank.composeView），
- * 不再出现在精确检索信封里。v1 冻结路径仍恒 undefined。
- */
-export type GatedSlotTag = 'marked' | 'ranked' | 'explore';
-
-/** #130 槽位汇总（结构同形 rank.ts ViewSlots，随 V2 hit 信封产出；v1 不产出该字段）。 */
-export interface GatedViewSlots {
-  readonly marked: number;
-  readonly ranked: number;
-  readonly explore: number;
-  /** 探索位名义名额（ceil 规则）与实际填充（池不足时如实暴露缺口，绝不造卡）。 */
-  readonly exploreWanted: number;
-  readonly exploreFilled: number;
-}
-
-/** 通过布尔门后的候选：在可解释候选上附加门原因。evidence 第一层恒 undefined（连续分演进项占位）。 */
-/**
  * P0 分级词面信号向量（#193）：纯整数留痕，不参与任何裁决/排序。
  * 算法在 lexical-signals.ts；此处只声明 DTO 形状，供门后卡与审计报告携带。
  */
@@ -362,54 +308,6 @@ export interface GradedSignals {
   minHitFieldLength: number;
   /** 命中字段中最长者码点数（无命中为 0）。 */
   maxHitFieldLength: number;
-}
-
-export interface GatedRankedCard extends ExplainedRankedCard {
-  gateReasons: GateReasonCode[];
-  /** 演进项占位：未来连续有界证据分承载位，第一层不填（恒 undefined），预留以避免未来破 API。 */
-  evidence?: number;
-  /** #130 截窗槽位：仅 applyGateV2 产出；v1 冻结路径恒 undefined（零漂移）。#178 起只会是 'marked' 或 'ranked'。 */
-  slot?: GatedSlotTag;
-  /**
-   * P0 分级词面信号（#193）：只在审计侧按需填充，生产门路径恒 undefined（零热路径开销、零判据影响）。
-   * 任何把它接进 accept/reject 或排序键的用法都属判据变更，必须另走预注册 §9。
-   */
-  gradedSignals?: GradedSignals;
-  /**
-   * rules-v3 局部聚集度见证五元组（#227，仅 applyGateV3 的 locality-pass 路径填充）：
-   * 全整数、可逐题手算复核；v1/v2 路径恒缺省，加字段不删字段保证旧信封零漂移。
-   */
-  localityDetail?: {
-    readonly fieldIndex: number;
-    readonly m: number;
-    readonly rareCount: number;
-    readonly span: number;
-    readonly gap: number;
-  };
-}
-
-/** 布尔门一次检索的完整裁决结果（含被拒候选，不静默丢弃，供可解释与漏召统计）。 */
-export interface GatedSearchOutcome {
-  status: GatedStatus;
-  /**
-   * 门过滤前的词面候选全集条数（applyGate 入参 candidates.length，#114）。
-   * 与 accepted 不同：accepted 已过门裁决且按 limit 截断；本字段不受 limit 影响，
-   * 供影子观测在不二次检索的前提下记录门控口径（gated-full）全集规模。加字段不删字段。
-   */
-  candidateCount: number;
-  /**
-   * 过门候选。v1 保持检索 score 排序；#129 起 V2 为 rankCards 字典序
-   * （weight→strength→occurred→cardId），均已按 limit（V2 缺省 10）截断。
-   */
-  accepted: GatedRankedCard[];
-  /** 被拒候选全集（不截断），每张附原因码。 */
-  rejected: GatedRankedCard[];
-  /** 仅 no-match/abstain 携带的汇总原因；hit 时为 undefined。tie-no-strict-leader 仅历史 v2 严格优超期产出，#129 起 V2 不可达。locality-conflict 仅 rules-v3 组级冲突弃权产出（#227）。 */
-  reason?: 'empty-query' | 'zero-lexical-hit' | 'all-rejected' | 'tie-no-strict-leader' | 'locality-conflict';
-  /** 对截断后 accepted 建的请求级 1..n 私有序号（复用 serial.ts，不落库）。 */
-  serialMap: SerialMap;
-  /** #130 截窗槽位汇总：仅 applyGateV2 hit 时产出；v1 与非 hit 分支恒 undefined。 */
-  slots?: GatedViewSlots;
 }
 
 /**

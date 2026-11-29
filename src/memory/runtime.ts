@@ -127,7 +127,7 @@ export interface DrainRoundReport {
   readonly durationMs: number;
 }
 
-/** 观测卡视图（v2：无 aliases 权威表，别名项恒空）。 */
+/** 观测卡视图（v2：mem_alias 已亡，无别名字段）。 */
 export interface ObservationCardView {
   readonly cardId: string;
   readonly eventId: string;
@@ -142,17 +142,6 @@ export interface ObservationCardView {
   readonly timeExpressions: readonly string[];
   readonly herWords: readonly string[];
   readonly disambiguator: string | null;
-  readonly aliases: readonly AliasView[];
-  readonly hitCount: number;
-  readonly lastHitMs: number | null;
-}
-
-/** 观测面别名项（v2 恒空数组，保留形状供观测台零改动）。 */
-export interface AliasView {
-  readonly term: string;
-  readonly source: string;
-  readonly sensitive: 0 | 1;
-  readonly status: string;
   readonly hitCount: number;
   readonly lastHitMs: number | null;
 }
@@ -183,7 +172,6 @@ export function toObservationCardView(card: MemoryCard): ObservationCardView {
     timeExpressions: toStringArray(card.timeExpressionsJson),
     herWords: toStringArray(card.herWordsJson),
     disambiguator: card.disambiguator,
-    aliases: [],
     hitCount: card.hitCount,
     lastHitMs: card.lastHitMs,
   };

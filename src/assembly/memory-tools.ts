@@ -26,10 +26,7 @@ import type { MemorySearchEnvelope, EpisodeSummary, EpisodeInput } from './index
 import type { TwoStageOutcome } from '../memory/search.ts';
 import type {
   CountScope,
-  GatedSearchOutcome,
-  GatedSlotTag,
   GatedStatus,
-  GatedViewSlots,
   MemoryCard,
   MissGateStatus,
   SerialMap,
@@ -62,40 +59,36 @@ export interface ShadowSink {
   record(fact: ShadowFact): void;
 }
 
-/** 对外安全卡视图（N14：白名单挑字段，无 sensitive/内部列/原文查询）。 */
+/**
+ * 对外安全卡视图（N14：白名单挑字段，无 sensitive/内部列/原文查询）。
+ *
+ * 批 8 保留：供 source-lookup-port.test.ts 的「源查 DTO 与门控卡视图结构隔离」负向守卫使用。
+ * slot/slots 内联形状（原 GatedSlotTag/GatedViewSlots 已随批 8 退役），结构同形零语义变化。
+ */
 export interface GatedCardView {
   readonly cardId: string;
   readonly serial: number;
   readonly anchorIds: readonly string[];
-  /** v2 召回面：要点全量（旧 display_cues 1..3 废弃）。 */
   readonly keypointWords: readonly string[];
   readonly gateReasons: readonly string[];
-  // #129 排序可见性字段：让她看得见"这条凭什么排这"，对抗位置偏见（N14 安全字段白名单）。
   readonly occurredMs: number;
   readonly timeLabel: string;
   readonly strength: number;
   readonly hitCount: number;
-  /**
-   * #130 截窗槽位（marked/ranked/explore）：仅 rules-v2 门结果携带；当前冻结 v1 派发下恒 undefined，
-   * 内核不伪造槽位（零漂移），切换 v2 后随门结果自然出现。
-   */
-  readonly slot?: GatedSlotTag;
+  readonly slot?: 'marked' | 'ranked' | 'explore';
 }
 
-/**
- * 工具统一返回形状（#114 拆除后单形态）：
- *  - on：门裁决状态 hit/abstain/no-match + 过门卡视图（abstain 仅 rules-v1 产出，#129 起 V2 全拒归 no-match）；
- *  - shadow：恒定 observing 空信封（7.2 DTO 定死，无 source 双形态键）。
- */
+/** 工具统一返回形状（旧 DTO，批 8 保留供结构隔离守卫；生产信封为 MemorySearchEnvelope）。 */
 export interface GatedSearchView {
   readonly status: GatedStatus | 'observing';
   readonly cards: readonly GatedCardView[];
-  /** 门过滤前词面候选全集条数（#129 截断可见：cards 可能少于总数）。 */
   readonly candidateTotal: number;
   readonly reason?: string;
   readonly serialMap: SerialMap;
-  /** #130 槽位汇总：仅 rules-v2 hit 结果携带；v1 冻结路径与 observing 空信封恒 undefined。 */
-  readonly slots?: GatedViewSlots;
+  readonly slots?: {
+    readonly marked: number; readonly ranked: number; readonly explore: number;
+    readonly exploreWanted: number; readonly exploreFilled: number;
+  };
 }
 
 /**
@@ -273,9 +266,6 @@ function observingView(atMs: number, channel: string): MemorySearchEnvelope {
     next_step: { action: 'stop', hint: '影子态无召回结果。' },
     trace_id: `tr_${atMs.toString(36)}_shadow`,
     channel,
-    status: 'observing',
-    cards: [],
-    serialMap: new Map<number, string>(),
   };
 }
 

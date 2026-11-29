@@ -44,26 +44,15 @@ import {
   MEMORY_SCHEMA_VERSION,
 } from './schema.ts';
 import type {
-  AliasRow,
   AuditItemRecord,
   AuditRunRecord,
   CardChangeSet,
   DecisionRecord,
-  ExplainedRankedCard,
   MemoryCard,
   MissObservationInput,
-  RankedCard,
   RevisionRecord,
-  SearchQuery,
   TruthFingerprint,
 } from './types.ts';
-
-/** 检索中间态不可用的统一错误（批 5 恢复；施工单 §5-5 授权如实报告，绝不静默降级）。 */
-function retrievalUnavailable(): never {
-  throw new UnavailableError(
-    `记忆检索中间态不可用：旧检索栈已于 L4 批 1 归档，两段式检索随批 5 恢复（${CARD_SCHEMA_MISMATCH} 不适用）`,
-  );
-}
 
 /** 选择索引目录（即 projection/memory-index/）。 */
 export interface StorePaths {
@@ -109,15 +98,11 @@ export interface MemoryReadHandle {
     readonly modelId: string;
     readonly weightsSha256?: string;
   }): VectorGeometryRead;
-  /** 中间态不可用（批 5 恢复）。 */
-  search(query: SearchQuery): Promise<RankedCard[]>;
   /** 几何版本窗口校验：版本/tokenizer/card_schema 不符抛 MemoryIndexStaleError。 */
   assertGeometryCurrent(): void;
   listEffective(atMs: number): MemoryCard[];
   /** 观测面：列出全部状态卡，确定性次序 occurred_ms, card_id。 */
   listAllCards(): MemoryCard[];
-  /** 中间态：mem_alias 已移除，恒返回空数组（不静默假装有数据）。 */
-  listAliasesByCard(cardId: string): AliasRow[];
   /** 观测面：卡/漏召台账聚合计数（纯 SELECT，参数化，零写）。 */
   observationCounts(): MemoryObservationCounts;
   /** 真值指纹与 stamp 不符抛 MemoryIndexStaleError（读操作拒绝服务）。 */
@@ -129,8 +114,6 @@ export interface MemoryReadHandle {
 
 /** 包内只读视图（N17）：不对装配层公开。 */
 export interface MemoryInternalReadHandle extends MemoryReadHandle {
-  /** 中间态不可用（批 5 恢复）。 */
-  searchExplained(query: SearchQuery): Promise<ExplainedRankedCard[]>;
 }
 
 /** 写柄打开选项（#117 哨兵注入）。 */
@@ -537,14 +520,6 @@ class ReadHandle implements MemoryReadHandle, MemoryInternalReadHandle {
     };
   }
 
-  async search(_query: SearchQuery): Promise<RankedCard[]> {
-    return retrievalUnavailable();
-  }
-
-  async searchExplained(_query: SearchQuery): Promise<ExplainedRankedCard[]> {
-    return retrievalUnavailable();
-  }
-
   assertGeometryCurrent(): void {
     assertMemoryGeometryCurrent(this.require(), this.file);
   }
@@ -563,11 +538,6 @@ class ReadHandle implements MemoryReadHandle, MemoryInternalReadHandle {
       .prepare('SELECT * FROM mem_card ORDER BY occurred_ms ASC, card_id ASC')
       .all() as Array<Record<string, unknown>>;
     return rows.map(cardFromRow);
-  }
-
-  listAliasesByCard(_cardId: string): AliasRow[] {
-    // mem_alias 已随批 1 移除；显式返回空数组（观测面口径），不抛错以免观测台整页崩。
-    return [];
   }
 
   observationCounts(): MemoryObservationCounts {

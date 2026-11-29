@@ -98,7 +98,7 @@ test('E2 verdict 映射四值＋字段在位＋ISO 东八区＋status active 恒
   assert.ok(env.queryInterpretation.includes('退押金'));
   assert.ok(env.next_step.action === 'drill' || env.next_step.action === 'stop');
   assert.equal(env.payload.results[0]?.status, 'active', 'ResultCard status 恒定 active');
-  assert.equal(env.status, 'found', '兼容 status 与 verdict 同值（on 态）');
+  assert.equal(env.verdict, 'found', 'v2 纯信封：verdict 唯一状态字段');
   // resultCardOf 字段
   const rc = resultCardOf(accepted('c1', ['退押金'], true), AT);
   assert.equal(rc.herMarked, true);
@@ -204,7 +204,7 @@ test('E5 三态灰度：off 不注册＋fail-closed；shadow observing 空信封
   });
   await assert.rejects(() => mk('off').gatedSearch({ text: '退押金' }), UnavailableError);
   const shadow = await mk('shadow').gatedSearch({ text: '退押金' });
-  assert.equal(shadow.status, 'observing');
+  assert.equal(shadow.verdict, 'empty_no_match', 'shadow 空信封 v2 化：verdict 表达空态');
   assert.equal(shadow.payload.results.length, 0);
   assert.equal(shadow.payload.nominees.length, 0);
   // on 态用 mock handle 真跑。

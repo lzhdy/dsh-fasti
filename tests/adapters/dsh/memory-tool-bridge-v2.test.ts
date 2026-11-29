@@ -301,10 +301,9 @@ test('L4 assembly 卡级确认：委托窄柄一次；非 on 态显式失败；c
 
 // ── L6 shadow 隐形登记 ────────────────────────────────────────────────────
 
-test('L6 shadow：observing 空信封透传（行为与批 6 一致）＋12.7.2 宿主配置登记注释在位', async () => {
+test('L6 shadow：v2 空信封透传（verdict+空 payload；批 8 兼容层拆除后）＋12.7.2 宿主配置登记注释在位', async () => {
   const observing: MemorySearchEnvelope = {
     ...envelopeOf(),
-    status: 'observing',
     verdict: 'empty_no_match',
     payload: {
       results: [], nominees: [], truncated: false, hasMore: false, total: 0,
@@ -314,7 +313,7 @@ test('L6 shadow：observing 空信封透传（行为与批 6 一致）＋12.7.2 
   const bridge = bridgeWith({ gatedSearch: async () => observing });
   const result = await bridge.call(MEMORY_TOOL_NAMES.gatedSearch, { text: '退押金' });
   const data = result['data'] as Record<string, unknown>;
-  assert.equal(data['status'], 'observing', 'shadow 态行为与批 6 一致');
+  assert.equal(data['status'], undefined, '批 8：旧 status 兼容字段已拆，v2 纯信封无此键');
   assert.deepEqual(data['results'], []);
   assert.equal(data['verdict'], 'empty_no_match');
 

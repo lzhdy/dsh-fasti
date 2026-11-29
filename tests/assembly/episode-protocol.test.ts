@@ -144,7 +144,7 @@ test('P5 稳定序号：同输入两次情节编排结果序逐字节一致', as
   const e1 = await tools(handle).gatedSearch({ text: 'q1', variants: ['q2'] });
   const e2 = await tools(handle).gatedSearch({ text: 'q1', variants: ['q2'] });
   assert.deepEqual(e1.payload.results, e2.payload.results, '结果集逐字节一致');
-  assert.deepEqual(e1.serialMap, e2.serialMap, '私有序号稳定');
+  // 序号表已随批 7 移到 adapters V2 层（buildSerialTableV2），信封不再携带。
   assert.deepEqual(e1.trace_id, e2.trace_id, 'trace_id 确定性');
 });
 

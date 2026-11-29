@@ -18,15 +18,13 @@
  * 呈现纪律三条：#153 状态靠信封结构表达（verdict/payload.nominees 是结构字段非话术）；
  * M6 禁列在信封层延续（不回显正文/内部列名/查询原文）；nominee 零写入延续。
  *
- * 信封类型含四个兼容字段（status/cards/serialMap/reason，旧 GatedSearchView 超集）——
- * 批 7 L6 透传前 adapters 消费旧字段，本批不碰 adapters（施工单 §5-6）；旧类型批 8 清理。
  */
 
 import { UnavailableError } from '../core/errors.ts';
 import { normalizeLexicalText, humanTimeLabel } from '../memory/lexical.ts';
 import type { RuntimeMemoryHandle, RuntimeSearchQuery } from '../memory/runtime.ts';
 import type { TwoStageOutcome, AcceptedCard, NomineeCard } from '../memory/search.ts';
-import type { MemoryCard, SerialMap } from '../memory/types.ts';
+import type { MemoryCard } from '../memory/types.ts';
 
 // ── 信封 v2 类型（正本 12.4 标准输出契约）─────────────────────────────────
 
@@ -92,12 +90,6 @@ export interface MemorySearchEnvelope {
   readonly episode?: EpisodeSummary;
   readonly trace_id: string;
   readonly channel: string;
-  // ── 兼容字段（批 7 前 adapters 消费；旧 GatedSearchView 超集）──
-  /** on 态=verdict 同值；shadow 态='observing'（旧 DTO 定死，批 7 宿主侧隐形）。 */
-  readonly status: EnvelopeVerdict | 'observing';
-  readonly cards: readonly ResultCard[];
-  readonly serialMap: SerialMap;
-  readonly reason?: string;
 }
 
 /** 变体情节协议入参（预注册 §3.2 M-3；assembly 层聚合，runtime 逐查询调用）。 */
@@ -295,20 +287,8 @@ export function toEnvelope(input: EnvelopeBuildInput): MemorySearchEnvelope {
     ...(input.episode === undefined ? {} : { episode: input.episode }),
     trace_id: traceIdOf(input.text, atMs, channel),
     channel,
-    // 兼容字段（批 7 前 adapters 消费）。
-    status: verdict,
-    cards: results,
-    serialMap: buildSerialMap(results),
-    ...(outcome.reason === null ? {} : { reason: outcome.reason }),
   };
   return envelope;
-}
-
-/** 请求级私有序号表（1..n → cardId）；批 7 前 adapters 消费，不落库、不跨请求。 */
-function buildSerialMap(cards: readonly ResultCard[]): SerialMap {
-  const map = new Map<number, string>();
-  for (const [i, c] of cards.entries()) map.set(i + 1, c.cardId);
-  return map;
 }
 
 // ── 编排（消费 TwoStageOutcome）──────────────────────────────────────────
@@ -354,5 +334,3 @@ export async function runSingleQuery(
   return runGatedSearch(handle, query, limit);
 }
 
-// 兼容层：旧工具层类型引用（批 8 清理前保持 export 不破）。
-export type { GatedSearchOutcome, SerialMap } from '../memory/types.ts';

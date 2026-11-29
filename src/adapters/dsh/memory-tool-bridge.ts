@@ -171,7 +171,6 @@ export function presentEnvelope(
     })),
   ];
   return {
-    status: envelope.status,
     verdict: envelope.verdict,
     summary: envelope.summary,
     as_of: envelope.as_of,
