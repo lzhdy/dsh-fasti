@@ -18,7 +18,7 @@
  * 时钟：atMs 只取注入的 now()，本文件不出现 Date.now()/Math.random()，线上行为可离线复现。
  */
 
-import { UnavailableError } from '../core/errors.ts';
+import { NotFoundError, UnavailableError } from '../core/errors.ts';
 import { normalizeLexicalText } from '../memory/lexical.ts';
 import { resolveSerials } from '../memory/serial.ts';
 import { runGatedSearch, toEnvelope, MAX_EPISODE_VARIANTS } from './index.ts';
@@ -127,6 +127,13 @@ export interface ResolvedPointers {
   readonly cardIds: readonly string[];
 }
 
+/** 卡级提名确认结果（批 7 裁-C）：adopted 恒 true，contentHash 为账实锚定的卡内容摘要。 */
+export interface ConfirmNomineeResult {
+  readonly adopted: true;
+  readonly cardId: string;
+  readonly contentHash: string;
+}
+
 export interface MemoryTools {
   /** 批 6：新信封 v2（含 verdict/payload/evidence/diagnostics）；入参加变体情节协议。 */
   gatedSearch(input: EpisodeInput): Promise<MemorySearchEnvelope>;
@@ -135,6 +142,12 @@ export interface MemoryTools {
   addMissAlias(input: { term: string; cardId: string }): AddMissAliasView;
   /** #130 第③跳采用记账：入参只有锚点 id（无查询词/指针/原文），模式门在内核收口。 */
   recordAnchorAdoption(input: { anchorId: string }): AnchorAdoptionView;
+  /**
+   * 卡级提名确认（批 7 裁-C）：serial→cardId 由桥翻译，本方法只认卡。
+   * 内部＝窄柄 `recordAnchorAdoption({cardId, atMs})`（#130 采用一笔，append-only 账本），
+   * 返回账实锚定的 contentHash。非 on 态抛 UnavailableError（写类动作不静默 deferred）。
+   */
+  confirmNominee(input: { readonly cardId: string; readonly atMs: number }): Promise<ConfirmNomineeResult>;
 }
 
 export interface CreateMemoryToolsDeps {
@@ -471,6 +484,24 @@ export function createMemoryTools(deps: CreateMemoryToolsDeps): MemoryTools {
         }
       }
       return { ok: true, anchorId: input.anchorId, atMs, matchedCards: cards.length, adopted, rejected };
+    },
+
+    async confirmNominee(input: { readonly cardId: string; readonly atMs: number }): Promise<ConfirmNomineeResult> {
+      // 确认是写类动作：非 on 态显式失败（不静默 deferred——桥必须让模型看到"没写成"）。
+      if (deps.mode !== 'on') {
+        throw new UnavailableError(`记忆门未开启（mode=${deps.mode}）：提名确认只在 on 态可写`);
+      }
+      const outcome = requireHandle().recordAnchorAdoption({ cardId: input.cardId, atMs: input.atMs });
+      if (!outcome.ok) {
+        throw new NotFoundError(`卡 ${input.cardId} 不存在或非 active：${outcome.reason}`);
+      }
+      // 账实锚定：content_hash 取采用瞬间的卡内容摘要（AdoptionRecord.content_hash，四字段封闭契约）。
+      const record = outcome.record as { readonly content_hash?: unknown };
+      const contentHash = typeof record.content_hash === 'string' ? record.content_hash : '';
+      if (contentHash === '') {
+        throw new UnavailableError('采用账本行缺 content_hash，账实锚定失败');
+      }
+      return { adopted: true, cardId: outcome.cardId, contentHash };
     },
   };
 }

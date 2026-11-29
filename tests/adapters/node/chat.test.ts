@@ -177,7 +177,7 @@ test('POST /chat happy path：线协议形状正确，user/assistant 双向落�
     assert.deepEqual(Object.keys(wire.body).sort(), ['messages', 'model', 'tools'], '第二刀请求体三键：model+messages+tools');
     assert.equal(wire.body['model'], MODEL);
     const wireTools = wire.body['tools'] as Array<{ type: string; function: { name: string } }>;
-    assert.equal(wireTools.length, 6, '固定 on：六工具每次请求都随包声明');
+    assert.equal(wireTools.length, 7, '固定 on：七工具（含批 7 提名确认）每次请求都随包声明');
     assert.ok(wireTools.every((tool) => tool.type === 'function'));
     assert.ok(!('tool_choice' in wire.body), '不硬编码 tool_choice，也不发采样参数');
     const messages = wire.body['messages'] as Array<{ role: string; content: string }>;
