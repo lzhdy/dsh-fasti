@@ -83,12 +83,32 @@ export interface MemoryObservationCounts {
   readonly misses: number;
 }
 
+/** 卡五源词形（批 5 验门用；安全解析坏行→空数组）。 */
+export interface CardWordForms {
+  readonly keypoint: readonly string[];
+  readonly time: readonly string[];
+  readonly entity: readonly string[];
+  readonly action: readonly string[];
+  readonly her: readonly string[];
+}
+
 /** 只读柄。 */
 export interface MemoryReadHandle {
   getCard(cardId: string): MemoryCard | null;
   getCardByEvent(eventId: string): MemoryCard | null;
   /** 按真源经历 id 反查锚定它的 active 卡（#44 她回查宽通道）。 */
   getCardsByAnchor(experienceId: string): MemoryCard[];
+  /** 批 5 捞路一：FTS MATCH（OR 表达式）→ card_id 有序集；空表达式返 []。 */
+  searchFtsCandidates(matchExpr: string): string[];
+  /** 批 5 捞路二：全量向量行（card_id 升序；BLOB→Float32Array）。 */
+  listVectors(): Array<{ readonly cardId: string; readonly vector: Float32Array }>;
+  /** 批 5 验门：卡五源词形读取（安全解析）。 */
+  getCardWordForms(cardId: string): CardWordForms;
+  /** 批 5 向量硬门：库内向量几何读数（带期望指纹比对，零写）。 */
+  vectorGeometry(expected?: {
+    readonly modelId: string;
+    readonly weightsSha256?: string;
+  }): VectorGeometryRead;
   /** 中间态不可用（批 5 恢复）。 */
   search(query: SearchQuery): Promise<RankedCard[]>;
   /** 几何版本窗口校验：版本/tokenizer/card_schema 不符抛 MemoryIndexStaleError。 */
@@ -457,6 +477,64 @@ class ReadHandle implements MemoryReadHandle, MemoryInternalReadHandle {
       }
     }
     return matched;
+  }
+
+  searchFtsCandidates(matchExpr: string): string[] {
+    if (matchExpr.trim() === '') return [];
+    const rows = this.require()
+      .prepare('SELECT card_id FROM mem_card_fts WHERE mem_card_fts MATCH ? ORDER BY card_id')
+      .all(matchExpr) as Array<{ card_id: string }>;
+    // 去重（FTS 对同卡多单元命中返回多行）+ 确定性升序。
+    return [...new Set(rows.map((r) => String(r.card_id)))].sort();
+  }
+
+  listVectors(): Array<{ readonly cardId: string; readonly vector: Float32Array }> {
+    const rows = this.require()
+      .prepare('SELECT card_id, vector_fp32 FROM mem_vectors ORDER BY card_id')
+      .all() as Array<{ card_id: string; vector_fp32: Buffer | Uint8Array }>;
+    const out: Array<{ cardId: string; vector: Float32Array }> = [];
+    for (const row of rows) {
+      const blob = row.vector_fp32;
+      if (blob === null || blob === undefined) continue;
+      const buf = Buffer.isBuffer(blob) ? blob : Buffer.from(blob);
+      // little-endian Float32 直接视图（复制字节，避免对齐问题）。
+      const bytes = new Uint8Array(buf.length);
+      bytes.set(buf);
+      out.push({ cardId: String(row.card_id), vector: new Float32Array(bytes.buffer) });
+    }
+    return out;
+  }
+
+  vectorGeometry(
+    expected?: { readonly modelId: string; readonly weightsSha256?: string },
+  ): VectorGeometryRead {
+    return readVectorGeometry(this.require(), expected);
+  }
+
+  getCardWordForms(cardId: string): CardWordForms {
+    const row = this.require()
+      .prepare(
+        `SELECT keypoint_words_json, time_expressions_json, entity_words_json,
+          action_phrases_json, her_words_json FROM mem_card WHERE card_id = ?`,
+      )
+      .get(cardId) as Record<string, unknown> | undefined;
+    const parse = (value: unknown): string[] => {
+      if (typeof value !== 'string') return [];
+      try {
+        const parsed: unknown = JSON.parse(value);
+        if (!Array.isArray(parsed)) return [];
+        return parsed.filter((item): item is string => typeof item === 'string' && item !== '');
+      } catch {
+        return [];
+      }
+    };
+    return {
+      keypoint: parse(row?.['keypoint_words_json']),
+      time: parse(row?.['time_expressions_json']),
+      entity: parse(row?.['entity_words_json']),
+      action: parse(row?.['action_phrases_json']),
+      her: parse(row?.['her_words_json']),
+    };
   }
 
   async search(_query: SearchQuery): Promise<RankedCard[]> {

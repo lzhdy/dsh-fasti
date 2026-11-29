@@ -63,8 +63,32 @@ export interface EmbeddingPort {
   /** 模型维度（base=768；玩具模型=8）。 */
   readonly dim: number;
   availability(): EmbeddingAvailability;
-  /** 与 texts 等长、每条 dim 维、L2 归一化；unavailable 端口抛 EmbeddingUnavailableError。 */
+  /** 文档侧编码（无前缀）——与 texts 等长、每条 dim 维、L2 归一化；unavailable 抛错。 */
   embed(texts: readonly string[]): Promise<Float32Array[]>;
+  /**
+   * 查询侧编码（批 5 §2.2a）：各 Port 实现内部按 model_id 前缀表拼模型族 instruction，
+   * 文档侧 embed 不变（非对称检索协议，官方设计）。未知模型族 → 无前缀（≡embed，不猜协议）。
+   */
+  embedQuery(text: string): Promise<Float32Array>;
+}
+
+/**
+ * 模型族 instruction 前缀表（§2.2a；Port 内常量，编排层不知道模型细节）。
+ * 按 model_id 关键字匹配；先匹配者生效（顺序有义：kalm/bge/qwen3 互不重叠）。
+ */
+export const QUERY_PREFIX_TABLE: readonly (readonly [string, string])[] = Object.freeze([
+  ['kalm', 'Instruct: Given a query, retrieve relevant memories\nQuery: '],
+  ['bge', '为这个句子生成表示以用于检索相关文章：'],
+  ['qwen3', 'Instruct: 检索与问题相关的中文文档\nQuery: '],
+]);
+
+/** 查模型族前缀（未知名返回空串＝不加前缀）。 */
+export function queryPrefixOf(modelId: string): string {
+  const id = modelId.toLowerCase();
+  for (const [key, prefix] of QUERY_PREFIX_TABLE) {
+    if (id.includes(key)) return prefix;
+  }
+  return '';
 }
 
 /** 对 unavailable 端口调用 embed 时抛（唯一抛错点；availability 判定全程不抛）。 */
@@ -222,6 +246,13 @@ class OnnxEmbeddingPort implements EmbeddingPort {
     return this.availabilityValue;
   }
 
+  async embedQuery(text: string): Promise<Float32Array> {
+    const prefix = queryPrefixOf(this.modelId);
+    const [vec] = await this.embed([`${prefix}${text}`]);
+    if (vec === undefined) throw new EmbeddingUnavailableError('empty-query-embed');
+    return vec;
+  }
+
   async embed(texts: readonly string[]): Promise<Float32Array[]> {
     if (this.availabilityValue.state !== 'available') {
       throw new EmbeddingUnavailableError(this.availabilityValue.reason);
@@ -376,4 +407,125 @@ export async function createOnnxEmbeddingPort(options: OnnxPortOptions): Promise
     session,
     vocab,
   );
+}
+
+// ── OpenAI 兼容 HTTP 实现（裁-F：KaLM/Ollama/llama.cpp 服务形态）───────────
+
+/** 可注入 fetch（测试 mock / 生产全局 fetch）。 */
+type FetchLike = (url: string, init: {
+  method: string;
+  headers: Record<string, string>;
+  body: string;
+  signal?: AbortSignal;
+}) => Promise<{
+  ok: boolean;
+  status: number;
+  json(): Promise<unknown>;
+}>;
+
+export interface OpenAiCompatPortOptions {
+  /** 配置注入（含协议戳，裁-G）：如 'kalm-v2.5@ollama-q8-pv1'。 */
+  readonly modelId: string;
+  readonly dim: number;
+  /** 服务根地址（如 'http://127.0.0.1:11434/v1'）。 */
+  readonly baseUrl: string;
+  /** 可选 API key；提供则带 Authorization: Bearer。 */
+  readonly apiKey?: string;
+  /** 可选超时毫秒（AbortSignal.timeout）；缺省 30000。 */
+  readonly timeoutMs?: number;
+  /** 仅测试注入：替换 fetch 以 mock /v1/embeddings 往返。 */
+  readonly fetchImpl?: FetchLike;
+}
+
+/**
+ * OpenAI /v1/embeddings 兼容客户端（无状态、无文件 IO）。
+ *
+ * - 可用性：构造即 available（服务型端口不预探测；运行期 5xx 视为 unavailable 同款不吞——
+ *   #131 吞错点唯一：embed 调用失败 → 上抛 EmbeddingUnavailableError，由编排层关向量路）；
+ * - 批量顺序：响应 data[].index 还原（调研 §17.2 四硬性之一，不按下标盲取）；
+ * - L2 归一在端口内做（与 ONNX 实现同口径）；
+ * - embedQuery 按 model_id 前缀表拼 instruction（非对称协议，文档侧 embed 不变）。
+ */
+class OpenAiCompatEmbeddingPort implements EmbeddingPort {
+  readonly modelId: string;
+  readonly dim: number;
+  private readonly baseUrl: string;
+  private readonly apiKey: string | undefined;
+  private readonly timeoutMs: number;
+  private readonly fetchImpl: FetchLike;
+
+  constructor(options: OpenAiCompatPortOptions, fetchImpl: FetchLike) {
+    this.modelId = options.modelId;
+    this.dim = options.dim;
+    this.baseUrl = options.baseUrl.replace(/\/+$/, '');
+    this.apiKey = options.apiKey;
+    this.timeoutMs = options.timeoutMs ?? 30000;
+    this.fetchImpl = fetchImpl;
+  }
+
+  availability(): EmbeddingAvailability {
+    return { state: 'available', modelId: this.modelId, weightsSha256: `http:${this.baseUrl}` };
+  }
+
+  async embedQuery(text: string): Promise<Float32Array> {
+    const prefix = queryPrefixOf(this.modelId);
+    const [vec] = await this.embed([`${prefix}${text}`]);
+    if (vec === undefined) throw new EmbeddingUnavailableError('empty-query-embed');
+    return vec;
+  }
+
+  async embed(texts: readonly string[]): Promise<Float32Array[]> {
+    if (texts.length === 0) return [];
+    const headers: Record<string, string> = { 'content-type': 'application/json' };
+    if (this.apiKey !== undefined) headers['authorization'] = `Bearer ${this.apiKey}`;
+    let response: { ok: boolean; status: number; json(): Promise<unknown> };
+    try {
+      response = await this.fetchImpl(`${this.baseUrl}/embeddings`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ model: this.modelId, input: [...texts] }),
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+    } catch (error) {
+      throw new EmbeddingUnavailableError(`http-request-failed: ${(error as Error).message}`);
+    }
+    // 5xx / 非 2xx 一律视为 unavailable（不吞、不返回空向量）。
+    if (!response.ok) {
+      throw new EmbeddingUnavailableError(`http-status-${response.status}`);
+    }
+    let payload: unknown;
+    try {
+      payload = await response.json();
+    } catch (error) {
+      throw new EmbeddingUnavailableError(`bad-json: ${(error as Error).message}`);
+    }
+    const data = (payload as { data?: unknown }).data;
+    if (!Array.isArray(data)) {
+      throw new EmbeddingUnavailableError('bad-response: data not array');
+    }
+    // 按 index 还原顺序（调研 §17.2）；校验每条维度 = dim。
+    const indexed = data
+      .map((item) => {
+        const row = item as { index?: unknown; embedding?: unknown };
+        const idx = typeof row.index === 'number' ? row.index : -1;
+        const emb = Array.isArray(row.embedding) ? row.embedding.map(Number) : [];
+        return { idx, emb };
+      })
+      .sort((a, b) => a.idx - b.idx);
+    if (indexed.length !== texts.length) {
+      throw new EmbeddingUnavailableError(`bad-response: got ${indexed.length} vectors for ${texts.length} texts`);
+    }
+    return indexed.map(({ emb }) => {
+      if (emb.length !== this.dim) {
+        throw new EmbeddingUnavailableError(`dim-mismatch: expected=${this.dim} actual=${emb.length}`);
+      }
+      return l2Normalize(Float32Array.from(emb));
+    });
+  }
+}
+
+/** 构造 OpenAI 兼容 HTTP 端口（服务型：不需要模型文件，构造即 available）。 */
+export function createOpenAiCompatEmbeddingPort(options: OpenAiCompatPortOptions): EmbeddingPort {
+  const fetchImpl = options.fetchImpl ?? ((async (url, init) => globalThis.fetch(url, init)) as FetchLike);
+  return new OpenAiCompatEmbeddingPort(options, fetchImpl);
 }

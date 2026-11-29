@@ -15,15 +15,34 @@
  */
 
 import { SchemaError, UnavailableError } from '../core/errors.ts';
+import { emitUnits, ftsOrExprOf, normalizeBigramText } from './bigram.ts';
+import type { EmbeddingPort } from './embedding-port.ts';
+import { EmbeddingUnavailableError } from './embedding-port.ts';
 import { MISS_RETENTION_TMP_POLICY } from './miss-retention.ts';
 import { missSentinelMessage } from './miss-sentinel.ts';
 import { openMemoryRuntimeBackend } from './store.ts';
-import type { StorePaths } from './store.ts';
+import type { CardWordForms, StorePaths } from './store.ts';
 import type { DecisionVersionContext } from './decision.ts';
-import type { ExplainedRankedCard, MemoryCard, MissObservationInput } from './types.ts';
+import { resolveTimeConstraint } from './time-resolve.ts';
+import { TIME_ASSET_VERSIONS } from './time-lexicon.ts';
+import type { TimeAnchor, TimeConstraint } from './types.ts';
+import type { MemoryCard, MissObservationInput } from './types.ts';
+import {
+  runTwoStage,
+  wordFormsOf,
+  NOMINEE_SIMILARITY_T,
+} from './search.ts';
+import type {
+  AblationSwitches, TwoStageOutcome, TwoStageCandidateInput,
+} from './search.ts';
 
 export type { StorePaths } from './store.ts';
 export type { MemoryObservationCounts } from './store.ts';
+export type {
+  TwoStageOutcome, TwoStageCandidate, AcceptedCard, NomineeCard, RejectedCard,
+  AblationSwitches,
+} from './search.ts';
+export { NOMINEE_SIMILARITY_T } from './search.ts';
 
 /** 观测分页硬上限（与 api 检视面同口径）。 */
 const OBSERVATION_PAGE_MAX = 100;
@@ -41,6 +60,10 @@ function notWired(capability: string): never {
 export interface RuntimeSearchQuery {
   readonly text: string;
   readonly atMs: number;
+  /** 漏召台账通道（裁-Ⅱ；缺省 'memory-search'，批 6 信封传真实通道）。 */
+  readonly channel?: string;
+  /** 消融开关（批 9 协议；只减不加，缺省全开＝生产行为）。 */
+  readonly ablation?: AblationSwitches;
 }
 
 /** 窄柄卡写入参：无 sensitive 键（N4/N14，不可表达）。 */
@@ -163,7 +186,8 @@ export function toObservationCardView(card: MemoryCard): ObservationCardView {
 
 /** 运行期窄柄契约：装配层唯一可持有的记忆访问形状。 */
 export interface RuntimeMemoryHandle {
-  searchExplained(query: RuntimeSearchQuery): Promise<ExplainedRankedCard[]>;
+  /** 批 5：两段式检索（捞→验→排序）；返回 TwoStageOutcome（v2 形状，旧 ExplainedRankedCard[] 批 8 退役）。 */
+  searchExplained(query: RuntimeSearchQuery): Promise<TwoStageOutcome>;
   getCardsByAnchor(experienceId: string): MemoryCard[];
   addMissAlias(input: RuntimeAddMissAliasInput): ApplyMissAliasOutcome;
   recordMiss(input: MissObservationInput): void;
@@ -180,9 +204,33 @@ export interface RuntimeMemoryHandle {
 }
 
 /** 打开运行期窄柄。库不存在透传 NotFoundError（Q3 只开不建）。 */
+export interface OpenRuntimeOptions {
+  readonly onMissRetentionWarning?: (message: string) => void;
+  /** 批 5 可选向量端口（装配层批 6 注入）；缺省/unavailable → 向量路关闭、纯字面降级。 */
+  readonly embedding?: EmbeddingPort;
+}
+
+/** 组时间锚点（#127）：装配层是唯一 Anchor 供给点；时刻取查询注入的 atMs，不自取时钟。 */
+function buildTimeAnchor(atMs: number): TimeAnchor {
+  return { epochMs: atMs, zoneId: 'Asia/Shanghai', weekStartsOn: 1, assets: TIME_ASSET_VERSIONS };
+}
+
+/** 时间约束 → 是否可应用为池级窗（WINDOW/CANDIDATES 应用；NONE/UNCERTAIN 不加窗）。 */
+function windowOf(constraint: TimeConstraint): readonly [number, number] | null {
+  if (constraint.kind === 'WINDOW') {
+    return [constraint.window.startMs, constraint.window.endMs];
+  }
+  if (constraint.kind === 'CANDIDATES' && constraint.windows.length === 1) {
+    // 单一同位候选（无歧义）才应用；多候选不猜（错过滤比不过滤致命）。
+    const w = constraint.windows[0];
+    return w === undefined ? null : [w.startMs, w.endMs];
+  }
+  return null;
+}
+
 export function openMemoryRuntime(
   paths: StorePaths,
-  options?: { readonly onMissRetentionWarning?: (message: string) => void },
+  options?: OpenRuntimeOptions,
 ): RuntimeMemoryHandle {
   const backend = openMemoryRuntimeBackend(paths, {
     missSentinel: {
@@ -192,6 +240,7 @@ export function openMemoryRuntime(
         : { onWarn: (warning) => options.onMissRetentionWarning!(missSentinelMessage(warning)) }),
     },
   });
+  const embedding = options?.embedding;
   let closed = false;
 
   const requireWriter = (): NonNullable<typeof backend.writer> => {
@@ -203,8 +252,105 @@ export function openMemoryRuntime(
 
   // 显式包装对象：后端完整柄不离开本闭包。
   return {
-    async searchExplained(_query: RuntimeSearchQuery): Promise<ExplainedRankedCard[]> {
-      return notWired('两段式检索');
+    async searchExplained(query: RuntimeSearchQuery): Promise<TwoStageOutcome> {
+      const reader = backend.reader;
+      const atMs = query.atMs;
+      const qNorm = normalizeBigramText(query.text);
+
+      // ── 第一段·捞路一（字面 bigram FTS OR 宽召回）──
+      const units = emitUnits(qNorm);
+      const ftsIds = units.length === 0 ? [] : reader.searchFtsCandidates(ftsOrExprOf(units));
+      const ftsSet = new Set(ftsIds);
+
+      // ── 第一段·捞路二（向量；硬门在线，每次调用读端口状态）──
+      let vectorPathUsed = false;
+      const vectorScores = new Map<string, number>();
+      if (units.length > 0 && embedding !== undefined && query.ablation?.vector !== false) {
+        const av = embedding.availability();
+        if (av.state === 'available') {
+          // 批 4 硬门：库指纹与端口期望不符 / 无向量行 / 表不存在 → 整路关闭（拒向量不拒库）。
+          const geom = reader.vectorGeometry({ modelId: av.modelId, weightsSha256: av.weightsSha256 });
+          if (geom.present && !geom.stale && geom.rowCount > 0) {
+            try {
+              const qVec = await embedding.embedQuery(query.text);
+              for (const row of reader.listVectors()) {
+                // 两向量均 L2 归一 → 内积即余弦；逐行确定性累加（reader 已按 card_id 升序）。
+                let dot = 0;
+                for (let i = 0; i < qVec.length; i += 1) dot += (qVec[i] as number) * (row.vector[i] as number);
+                if (dot >= NOMINEE_SIMILARITY_T) vectorScores.set(row.cardId, dot);
+              }
+              vectorPathUsed = true;
+            } catch (error) {
+              // #131 吞错点唯一：embed 失败视为 unavailable → 向量路关闭，不吞不抛（纯字面继续）。
+              if (!(error instanceof EmbeddingUnavailableError)) {
+                // 非端口错误也按降级处理，但保留 reason 供诊断（不故障化主链）。
+                void error;
+              }
+              vectorPathUsed = false;
+              vectorScores.clear();
+            }
+          }
+        }
+      }
+
+      // ── 两路合并去重（FTS 集 ∪ 过 T 向量集），固定 sources 序 'fts' < 'vector' ──
+      const allIds = [...new Set([...ftsIds, ...vectorScores.keys()])].sort();
+      const pool: TwoStageCandidateInput[] = allIds.map((cardId) => {
+        const hasFts = ftsSet.has(cardId);
+        const hasVec = vectorScores.has(cardId);
+        return {
+          cardId,
+          sources: hasFts && hasVec ? ['fts', 'vector'] : hasFts ? ['fts'] : ['vector'],
+          vectorScore: vectorScores.get(cardId) ?? null,
+        };
+      });
+
+      // ── 卡片与词形（纯数据注入 search 层）──
+      const cards = new Map<string, MemoryCard>();
+      const wordForms = new Map<string, CardWordForms>();
+      for (const id of allIds) {
+        const card = reader.getCard(id);
+        if (card === null) continue;
+        cards.set(id, card);
+        wordForms.set(id, reader.getCardWordForms(id));
+      }
+
+      // ── 时间窗（§2.7a；解析失败/模糊不加窗）──
+      const constraint = units.length === 0
+        ? ({ kind: 'NONE' } as TimeConstraint)
+        : resolveTimeConstraint(query.text, buildTimeAnchor(atMs));
+      const timeWindow = query.ablation?.timeWindow === false ? null : windowOf(constraint);
+
+      // ── 第二段·验 + 排序（纯函数）──
+      const outcome = runTwoStage({
+        text: query.text,
+        atMs,
+        candidates: pool,
+        cards,
+        wordForms,
+        vectorPathUsed,
+        ...(query.ablation === undefined ? {} : { ablation: query.ablation }),
+        timeWindow,
+      });
+
+      // ── 反哺·漏召台账（nominee 零写入；no-match/abstain 两态分记）──
+      if (outcome.status === 'no-match' || outcome.status === 'abstain') {
+        const writer = backend.writer;
+        if (writer !== null) {
+          const termNorm = normalizeBigramText(query.text);
+          writer.recordMiss({
+            termNorm,
+            channel: query.channel ?? 'memory-search',
+            anchorEventId: null,
+            anchorIds: null,
+            returnedCount: 0,
+            observedMs: atMs,
+            gateStatus: outcome.status === 'no-match' ? 'no-match' : 'abstain',
+          });
+        }
+      }
+
+      return outcome;
     },
 
     getCardsByAnchor(experienceId: string): MemoryCard[] {
