@@ -57,6 +57,42 @@ export const DEFAULT_PRUNE_DF_RATIO = 0.10;
  */
 export const MIN_CORPUS_FOR_PRUNING = 100;
 
+/**
+ * 证据特异性下限（批 9-S · D-5 修复；终审判定「IDF 密度 sum/N 量纲缺陷」的对策）。
+ *
+ * 语义：一个 bigram 只有 idf ≥ 此值才算「有区分度的证据单元」，覆盖率约 ≤ DEFAULT_PRUNE_DF_RATIO。
+ * 与索引期 prunedGrams 是**同一原则的两个落点**：大库（N ≥ MIN_CORPUS_FOR_PRUNING）在索引期剔除
+ * 无区分度单元，小库（N < 100，statistics 不可靠、不剔除）由本闸在查询期接管。
+ *
+ * 值域推导（逐位可手算）：idf(g) = floor(Q·ln((n+1)/(df+0.5)))，令 df = r·n 取 n 足够大的极限
+ * → Q·ln(1/r)。取 r = DEFAULT_PRUNE_DF_RATIO = 0.10 → 1000·ln(10) = 2302.585 → **2302**。
+ * 取字面整数而非在热路径调用 Math.log：查询期只做整数比较，逐题可复现（浮点纪律见文件头）。
+ * 与 prune 的关系由 tests/memory/term-idf.test.ts 锁定（改 r 必须同步改此常量，否则表红）。
+ *
+ * 为什么不做 sum/N：idf 公式恒等于 Q·ln((n+1)/(df+0.5))——它**只是覆盖率 (n+1)/(df+0.5) 的函数**，
+ * 对库规模 N 天然尺度不变（固定 df/n 时 idf 有界收敛）。再除 N 等于把判据变成「稀有度 ÷ 库规模」，
+ * 库越大越难命中（N=280 需 1 词、N=10000 需 31 词才能过同一门）——即「越用越笨」。故判据必须停在
+ * idf 尺度上，不引入任何以 N 为分母的二次缩放。
+ */
+export const GATE_MIN_TERM_IDF = 2302;
+
+/**
+ * 本表可达到的 idf 上限＝df=1（全库仅出现一次）单元的 idf。
+ * 极小语料（N 小于约 14）时连 df=1 也达不到 GATE_MIN_TERM_IDF——若硬套固定门，
+ * 任何查询都判 rejected＝整条 hit 路静默失效（违反正本第 12 章「不得静默失败」）。
+ * 故实际判据取 min(GATE_MIN_TERM_IDF, maxReachableIdf)：小库自动退化为「≥1 词形」旧口径
+ * （可解释、有留痕），大库按特异性闸严格执行。构建期与查询期共用此纯函数，口径不会漂移。
+ */
+export function maxReachableIdf(n: number): number {
+  if (n <= 0) return 0;
+  return Math.floor(IDF_FIXED_POINT_Q * Math.log(1 + (n - 1 + 0.5) / (1 + 0.5)));
+}
+
+/** 生效的特异性闸（整数；构建期与查询期同式，无浮点进热路径以外）。 */
+export function effectiveGateMinIdf(n: number): number {
+  return Math.min(GATE_MIN_TERM_IDF, maxReachableIdf(n));
+}
+
 export interface BuildTermIdfInput {
   readonly fieldDocuments: readonly string[];
   /** 剔除阈值；缺省 DEFAULT_PRUNE_DF_RATIO。 */
@@ -113,6 +149,38 @@ export function lookupTermIdf(table: FrozenTermIdfTable, gram: string): number |
   assertTable(table);
   const entry = table.weights.find((candidate) => candidate.gram === gram);
   return entry === undefined ? null : entry.idf;
+}
+
+export interface EvidenceSpecificity {
+  /** 证据单元中的最强 idf（无已登录证据单元时 null）。 */
+  readonly maxIdf: number | null;
+  /** 本次实际使用的特异性下限（int；小库已按 maxReachableIdf 钳位）。 */
+  readonly gateMinIdf: number;
+  /** maxIdf !== null 且 maxIdf >= gateMinIdf。 */
+  readonly passes: boolean;
+}
+
+/**
+ * 证据特异性判定（批 9-S · D-5）：取证元最强的共享单元，比特异性下限即可。
+ *
+ * 为什么是 max 而非 sum：判据要回答的是「这条证据链里有没有**至少一个**真正稀有的单元」。
+ * 用 sum 时，若干个通用词的权重可以拼凑越过任何阈值（正是旧 sum/N 门被「每天×2」穿透的机制）；
+ * 取 max 则通用词无论堆多少都只能是 max 不变，堆量不能造出特异性。判据因此对**证据条数免疫**，
+ * 也对**库规模免疫**（idf 只依赖覆盖率）。证据力度（多单元累加）仍由排序层与 nominee 承担。
+ */
+export function judgeEvidenceSpecificity(
+  grams: Iterable<string>,
+  table: FrozenTermIdfTable,
+): EvidenceSpecificity {
+  assertTable(table);
+  const gateMinIdf = effectiveGateMinIdf(table.fieldDocumentCount);
+  let maxIdf: number | null = null;
+  for (const gram of grams) {
+    const idf = lookupTermIdf(table, gram);
+    if (idf === null) continue;
+    if (maxIdf === null || idf > maxIdf) maxIdf = idf;
+  }
+  return { maxIdf, gateMinIdf, passes: maxIdf !== null && maxIdf >= gateMinIdf };
 }
 
 export interface TermIdfQueryWeight {

@@ -20,6 +20,7 @@ import { normalizeBigramText, emitUnits } from './bigram.ts';
 import { memoryStrength, normalizeLexicalText } from './lexical.ts';
 
 import type { FrozenTermIdfTable } from './term-idf.ts';
+import { judgeEvidenceSpecificity } from './term-idf.ts';
 import type { MemoryCard } from './types.ts';
 
 // ── 冻结常量（修订走预注册程序，主控三轮质询定值）────────────────────────
@@ -36,13 +37,15 @@ import type { MemoryCard } from './types.ts';
 export const NOMINEE_SIMILARITY_T = 0.46;
 
 /**
- * 证据判定 IDF 门密度（批 9-R，预注册修订主控批准）：hit 判据＝「共享 bigram 的 IDF 加权和
- * ÷ 表 N ≥ GATE_DENSITY」——sum/N 定比无量纲，跨库规模适用（考场 280 卡与单卡 E2E 同一把尺）。
- * 定值：考场实测 sum/N 分布——金标 p50 密度≈18.7、异簇无关 p95 密度≈9.3，交汇处取 12
- * （通用词独撞密度趋 0 自动跳过；特征词撑起证据——Lucene/ES BM25 业界标准）。
- * 定值程序：与 NOMINEE_SIMILARITY_T 同（实测分布→主控批准留痕）。
+ * 证据特异性下限（批 9-S · D-5 修复，取代 GATE_DENSITY=12 的 sum/N 密度判定）。
+ *
+ * 旧门 `sum(idf)/N ≥ 12` 有量纲缺陷：idf 公式恒等于 Q·ln((N+1)/(df+0.5))，只依赖覆盖率、
+ * 对库规模天然尺度不变；再除 N 就等于「稀有度 ÷ 库规模」，库越大越难命中（N=280 需 1 词、
+ * N=10000 需 31 词过同一门＝越用越笨）。新判据停在 idf 尺度上：**证据单元中至少一个
+ * idf ≥ GATE_MIN_TERM_IDF**（约覆盖率 ≤10%，与索引期 prunedGrams 同一原则），
+ * 无 N 二次缩放，故跨库规模一致。逻辑落在 term-idf.judgeEvidenceSpecificity（纯整数）。
  */
-export const GATE_DENSITY = 12;
+export { GATE_MIN_TERM_IDF } from './term-idf.ts';
 
 /** 消融开关：只减不加（值为 false 的源被关闭）；缺省空＝全开＝生产行为。 */
 export interface AblationSwitches {
@@ -227,26 +230,25 @@ function judgeCandidate(
       evidenceSources.push(source);
     }
   }
-  // 两级判据（批 9-R3 定稿）：
-  //   ① 精确性闸：至少一条**整词包含**证据（防 IDF 密度把语义无关卡放行——实测去掉后违规 2244）
-  //   ② 抗通用词闸：IDF 密度 ≥ GATE_DENSITY（防通用词跨主题充当证据——实测「每天」180 次）
+  // 两级判据（批 9-R3 定稿；批 9-S D-5 修第二级量纲）：
+  //   ① 精确性闸：至少一条**整词包含**证据（防 IDF 特异性把语义无关卡放行）
+  //   ② 抗通用词闸：证据单元中**至少一个** idf ≥ effectiveGateMinIdf（防通用词跨主题充当证据）
   // 两级都过才 hit；无表（旧库/降级）只走①，行为兼容。
   if (evidenceWords.length > 0) {
     if (termIdfTable !== null && termIdfTable !== undefined) {
       const queryUnitSet = new Set(emitUnits(qNorm));
       const seenGrams = new Set<string>();
       const prunedSet = new Set(termIdfTable.prunedGrams ?? []);
-      let weightSum = 0;
+      const evidenceGrams: string[] = [];
       for (const { word } of words) {
         const units = new Set(emitUnits(normalizeLexicalText(word)));
         for (const gram of units) {
           if (!queryUnitSet.has(gram) || seenGrams.has(gram) || prunedSet.has(gram)) continue;
           seenGrams.add(gram);
-          const entry = termIdfTable.weights.find((w) => w.gram === gram);
-          if (entry !== undefined) weightSum += entry.idf;
+          evidenceGrams.push(gram);
         }
       }
-      if (weightSum / termIdfTable.fieldDocumentCount < GATE_DENSITY) {
+      if (!judgeEvidenceSpecificity(evidenceGrams, termIdfTable).passes) {
         const hint = card === undefined ? [] : collectHint(qNorm, forms, ablation);
         return { state: 'rejected', evidenceWords: [], evidenceSources: [], hint, reasons: ['idf-below-gate'] };
       }
