@@ -60,6 +60,11 @@ export interface BuildOptions {
    * 端口由 CLI 在 --embedding-model 时注入；builder 只认契约不认实现。
    */
   embedding?: EmbeddingPort;
+  /**
+   * 调用方是否显式请求了向量（CLI 传了 --embedding-model 即 true，与端口可用性无关）。
+   * 供 BuildReport.vectorUnavailableReason 区分 absent 两因：未请求 vs 请求了但端口不可用。
+   */
+  embeddingRequested?: boolean;
 }
 
 /** 漏召留存对账报告块（dry-run 与 apply 同口径，只报事实不做判断）。 */
@@ -106,6 +111,8 @@ export interface BuildReport {
   vectorWeightsSha256: string | null;
   /** 向量几何三态（裁-E）。 */
   vectorStatus: VectorGeometryStatus;
+  /** absent 时不可用原因（传了 --embedding-model 但端口 unavailable＝四因 reason；未传＝null）。 */
+  vectorUnavailableReason: string | null;
   /** 输出影子库内的向量读数（E8/E9 断言用）。 */
   vectorGeometry: VectorGeometryRead;
   /** 目标库（realIndexDir）内的向量读数——换模型前的旧指纹（裁-E ②）。 */
@@ -578,6 +585,11 @@ export async function buildMemoryIndex(options: BuildOptions): Promise<BuildRepo
     //  - apply：报告面向切换后的新库 → 用切换后的读数（新 B vs 配置 B → consistent）。
     const statusFrom = (geom: VectorGeometryRead): VectorGeometryStatus =>
       !vectorEnabled ? 'absent' : geom.stale ? 'stale' : 'consistent';
+    // absent 两因区分（裁-E 文案与 --json 同源）：显式请求了向量但端口不可用 → 带四因 reason。
+    const vectorUnavailableReason = options.embeddingRequested === true &&
+        availability?.state === 'unavailable'
+      ? availability.reason
+      : null;
 
     if (options.dryRun) {
       const vectorStatus = statusFrom(storedVectorGeometry);
@@ -596,6 +608,7 @@ export async function buildMemoryIndex(options: BuildOptions): Promise<BuildRepo
         vectorModel,
         vectorWeightsSha256,
         vectorStatus,
+        vectorUnavailableReason,
         vectorGeometry,
         storedVectorGeometry,
       };
@@ -640,6 +653,7 @@ export async function buildMemoryIndex(options: BuildOptions): Promise<BuildRepo
       vectorModel,
       vectorWeightsSha256,
       vectorStatus,
+      vectorUnavailableReason,
       vectorGeometry,
       storedVectorGeometry,
     };

@@ -188,11 +188,15 @@ function vectorStatusLines(report: BuildReport): string[] {
   const stored = report.storedVectorGeometry;
   const storedModels = stored.models.length === 0 ? '（空）' : stored.models.join(', ');
   if (report.vectorStatus === 'absent') {
+    const unavailableReason = report.vectorUnavailableReason;
+    const causeLine = unavailableReason === null
+      ? '⚠ 本次重建未启用向量（未传 --embedding-model）：向量路关闭；'
+      : `⚠ 本次重建未启用向量（已传 --embedding-model 但端口不可用：${unavailableReason}）：向量路关闭；`;
     return [
       '── 向量几何 ────────────────────────────────────────────────────',
-      '⚠ 本次重建未启用向量（未传 --embedding-model）：向量路关闭；',
+      causeLine,
       `  目标库内旧向量指纹 ${storedModels} 将被清空，检索退为纯字面路。`,
-      '  若此前依赖向量召回，请显式传 --embedding-model 重跑。',
+      '  若此前依赖向量召回，请排查上述原因后显式传 --embedding-model 重跑。',
     ];
   }
   if (report.vectorStatus === 'stale') {
@@ -513,6 +517,7 @@ async function main(): Promise<void> {
         dryRun,
         sinceRevision: options.sinceRevision,
         embedding: embeddingPort,
+        embeddingRequested: options.embeddingModel !== undefined,
       });
     } catch (error) {
       process.stderr.write(`错误：${(error as Error).message}\n`);
