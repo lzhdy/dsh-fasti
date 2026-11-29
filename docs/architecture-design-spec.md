@@ -935,6 +935,8 @@ open ──(静默/闭环)──→ closed ──(做梦/淘汰)──→ archiv
 
 **选择不发生在建卡环节**：建卡全量、可重建；"此刻想起哪张"由检索布尔门在读出时裁决（宁空勿错），"作废／遗忘"由她的决策台账在重建时回放。本机制是复盘产线的下游落地件（复盘的结论经它落成卡），但它本身不是复盘，也不依赖复盘才能做第一类机械建卡。
 
+> **【2026-11-30 回写-Ⅶ：三空源现状（批 2 裁-1）】** 卡面五源中 `entityWordsJson`／`actionPhrasesJson`／`herWordsJson` **恒 `[]`**：一期无确定性 NER，凭数据立项增密（#252 实体层、#120 漏召别名建议器为前置），不预填——宁可没有函数，不可假装能派生。确定性派生来源仅 keypoint／time 两源＋已转正模型词（model_words）。（依据：`src/memory/card-derive.ts:145-160` 卡面总装定值表；批 2 施工单裁-1。）
+
 ## 6.3 独立投影 memory-index：零正文轻卡库
 
 记忆索引是 L3 之外的**独立投影**，位于 `projection/memory-index/`，与 `fasti.sqlite` 平级、互不引用。构建器只读 `experiences/`、`events/` 的 JSONL，不打开 fasti.sqlite、不碰 state，因此宿主运行时也能离线构建，不存在第二个写实例争抢。目录三件：`memory-index.sqlite`（轻卡索引库，原子 tmp+rename 落盘）、`revisions.jsonl`（迁移/构建账本，operator 取值 `offline-cli`，append-only）、`decisions.jsonl`（建卡/选择决策台账，created_by 取值 `her`，预对齐决策格式但不是 judgment_ledger）。
@@ -950,6 +952,8 @@ SQLite 规定六张表（`src/memory/schema.ts`）：
 | `mem_audit_run`／`mem_audit_item` | 离线审计的批次与明细 |
 
 轻卡只存 card_id、event_id、权威锚点 `anchor_json`（真源经历 id 列表）、channel、类型与选择状态。她记得什么的原文永远在真源，索引里只有指针和线索——索引可随时整体丢弃重建，注入时必须回真源下钻，索引无法被当成记忆本身。schema 版本从 1 起，走 revisions 账本演进，禁止 ALTER 原地改历史行。
+
+> **【2026-11-30 回写-Ⅰ：memory-index 表清单修订（批 1 新卡 schema v2）】** 上文"规定六张表"为 L4 重设计前旧口径，现行以 `src/memory/schema.ts` 为准共**七张**：`schema_meta`／`mem_card`（列全换：零正文轻卡＋锚点＋模型词列）／`model_words`（**新增**：模型派生词登记，转正前不进 FTS）／`mem_vectors`／`mem_miss`／`mem_audit_run`／`mem_audit_item`；**`mem_alias` 已移除**（检索别名机制随旧检索栈归档），旧 CHECK 约束废弃。（依据：`src/memory/schema.ts:17-183` 七处 CREATE TABLE；批 1 施工单；交接书 P-1。）
 
 ## 6.4 目标函数、三条质量红线与检索内核
 
@@ -1030,6 +1034,12 @@ SQLite 规定六张表（`src/memory/schema.ts`）：
 **#130 采用计数挂钩与 8:2 探索截窗（2026-11-19 主控拍板，I10 重裁落地）。** ①采用事实：仅 mode=on、第③跳 rawText 原文下钻成功才计数（她真的取回忆了，不管有没有说出口），过门/序号解析不算；shadow/off 零写入返 deferred 不阻阅读；同一检索情节同锚点重复下钻至多 +1，锚点映不回 active 卡不计数；只记 card_id＋at_ms＋卡面 content_hash，不记查询词与原文。②窄写与账本：两列唯一写口是 `recordAnchorAdoption` 窄写（单事务 BEGIN IMMEDIATE 仅 UPDATE 两列、事务内再核验 active），DB 提交成功后才向投影内 append-only `adoptions.jsonl` 追加一行；builder 每次重建折叠账本重算两列、旧库漂移值被整肃，账本缺失即归零，两列从零可恢复；`reconcileAdoptions` 纯比较器＋`assertAdoptionsReconciled` 硬失败守卫钉死账实一致（漂移码 `adoption-db-ledger-drift`/`adoption-ledger-db-missing`）。③截窗：完整有序名单一张不删，截窗内 marked→ranked→explore 三块 8:2 分槽，N≥2 时探索名额 `exploreWanted=ceil(0.2N)`、N=1 无保底独苗给老卡；探索池只放 hitCount=0 全新卡（衰减归零但 hitCount>0 的老卡留老卡池），有放回抽取经注入式 mulberry32（种子 `atMs>>>0`，禁 Math.random）、同窗去重；**探索位是纯运气不做公平轮转**——池不足如实回填不造卡、允许某张新卡长期落空（主控原话："有些东西就是要看运气，记忆也是，总会有漏掉的地方，它在哪里，但你就是想不起来，这是该有的。"）。④DTO 每卡增可选 `slot`（marked/ranked/explore）、顶层增 `slots`（marked/ranked/explore/exploreWanted/exploreFilled 五字段）；rankCards（完整序，limit:null）与 composeView（截窗分块）拆成两个纯函数，V1 冻结路径 slot/slots 恒缺省零漂移。马太效应由"离散步进归零＋纯运气探索位"取代旧 ε/桶候选，不再另立解法。
 
 **e10 实测留档（2026-11-19 重跑，350 题只读）**：tie-no-strict-leader 在封存卷实际触发 0 次，旧 81 个 abstain 经逐题核对全部是 all-rejected 而非平局弃权，故“救回平局”在本卷无题数增量（可回答仍 182，hit 接受卡均为 1 张）；可观测变化为状态语义归位（abstain/all-rejected→no-match/all-rejected，矩阵 no-match→no-match 87→168），多卡有序/权重/遗忘排序由单元与集成红测（rank 16 测＋门级接线测）锁结构，实证等阶段 2 新合成世界与真实采用数据。time-conflict 误杀 4 题曾保留为 P4 挂账，**已在 #131 清零**：时间窗摘出 V2 热路径后该四题（idx 0/5/12/17）全部回到 hit、带 time-window-ignored 留痕，全卷 time-conflict 0/0（详见 §6.6.1"#131 收刀"段与仓库外 stage0 `.pre131` 重跑留档）。
+
+> **【2026-11-30 回写-Ⅱ：L4 两段式检索算法（批 5）】** 现行检索为两段式：**捞**（FTS OR 宽召回＋向量全库内积并集，向量经 EmbeddingPort 自批 4 引入）→ **验**（逐候选确定性证据判定，产三态 hit／nominee／rejected 带原因码）→ **排**（her 标记 > 采用强度 > 事件新旧 > cardId 字典序）。提名相似度阈值 `NOMINEE_SIMILARITY_T=0.46`（批 9 T 校准）。本节旧"确定性布尔门"口径由本算法承接演进（6.6.1／6.6.2 双轨休眠记录保留历史判据）。（依据：`src/memory/search.ts:37` NOMINEE_SIMILARITY_T、`:210` judgeCandidate、`:304` compareAccepted、`:319` runTwoStage；批 5 施工单。）
+
+> **【2026-11-30 回写-Ⅳ：证据两级判据（批 9-R3 定稿＋批 9-S D-5 修复形态）】** 判"证据"两条件：①查询与卡面词形存在**至少一个整词包含**的共享单元；②该证据单元特异性达标——**至少一个单元 idf ≥ GATE_MIN_TERM_IDF(=2302)**（≈覆盖率 ≤10%，与索引期 prunedGrams 同源；纯整数判定）。**旧形态警示**：批 9-R 曾引入 `sum/N ≥ 12` 密度门，因量纲缺陷（idf 已是覆盖率的函数、再除 N 即库规模二次缩放）被批 9-S（`8277d13`）以 max-idf 特异性门**取代**，不得再以旧形态作现行口径引用。小库钳位：N<100 时退化为"≥1 词形"而非静默全拒。（依据：`src/memory/search.ts:41-53`；`src/memory/term-idf.ts:67-77`；tests/memory/term-idf.test.ts T1–T5。）
+
+> **【2026-11-30 回写-Ⅴ：IDF 冻结表机制（批 9-R）】** IDF 表随库构建随库 stamp：字段文档＝卡面五源词形串（列序 7–11：keypoint/entity/action/time/her），公式 `idf(g)=floor(1000·ln((N+1)/(df(g)+0.5)))`（Lucene BM25 IDF 整数化；浮点封闭在离线建表函数，热路径只剩整数加权和）；`df/N ≥ 10%` 无区分度单元建索引即剔除（prunedGrams，DEFAULT_PRUNE_DF_RATIO=0.10，N<100 不剔除）；独立 schema 版本＋坏快照 fail-loud。（依据：`src/memory/term-idf.ts:3-77`；`src/memory/builder.ts:484-494` buildTermIdfTable 随库生成；批 9 施工单。）
 
 ## 6.7 运行期窄柄：恰八个方法
 
@@ -1185,6 +1195,8 @@ SQLite 规定六张表（`src/memory/schema.ts`）：
 
 应提供的离线脚本类别：事件补切回填、raw-turns 迁移与迁移自检、实时会话模拟、记忆索引离线首建／重建、四态审计与红线度量、变异反证、冻结面守门核验、实时面核验。所有带写操作的脚本默认 dry-run。
 
+> **【2026-11-30 回写-Ⅵ：卷角色机制 --role（批 9-R4）】** 封存世界构造器 `scripts/build-sealed-world.ts` 支持 `--role sealed|dev|val|final`：`sealed` 为预注册封存卷（seed 冻结 SEALED_WORLD_SEED；**已被九轮调参消耗，不得再作验收依据**）；`dev`（seed 20261201）可调参／`val`（20261202）验证／`final`（20261203）终验一次定生死、考后不得调参。dev/val/final 三卷为批 9-R4 后新建独立卷，用于证修复是真实改进而非过拟合。（依据：`scripts/build-sealed-world.ts:1209-1235`；批 9 施工单；交接书 §5.7。）
+
 ## 9.4 "虽流行仍不做"冻结清单 K1–K13
 
 任何实现引入即驳回；带触发条件者必须先凭数据满足条件、走外审才能重议。
@@ -1325,6 +1337,8 @@ SQLite 规定六张表（`src/memory/schema.ts`）：
 
 
 **号段现状一句话**：已取号到 **#256**（#252 联系人实体识别与归并（**占位待立项**，2026-11-26 主控确认取号）、#253 事件层机械修正的她侧接入（**占位待立项**，2026-11-27 主控确认取号）、#254 分切质量仓外体检与候选算法离线对照（**占位待立项**，2026-11-27 主控确认取号）、#255 经历切分 A 类信号扩展（**占位待立项**，2026-11-27 主控确认取号）、#256 程序运行日志注出式 FileLogger 边界落盘（**占位待立项**，2026-11-27 主控确认取号）见上方各行；#240 网页观测台外观挂件见本行；#244–#245 多尺寸适配只读审计、#246 固定全屏方案评估、#247–#250 B 方案 Node 启动器代开浏览器、#251 窄屏顶栏止血见上方各行，细则统一落正本 11.13.20；#179 盲包生成器 v2 见本行；#133–#178 区间登记滞后见本表区间汇总行）；#118 是**预留**而非空号；#119 插队号、#120 锁定给漏召别名建议器（待立项）、#121 影子观测端口（已实现）、#122 记忆装配断口修复（已实现并真机验收）、#123 key_points cue 派生（P1–P5 已实现、P6 预注册 v4 已冻结待施工，2026-11-17 事后追认补登，落地登记见 11.12）、#124 bigram 索引几何卡（**已④实现完成·已验收并 push、真机 v3 已切换**，2026-11-17）、#125 路 B 收编评估（**占位待立项**，2026-11-18）、#126 P6 NOT-PASSED 整改阶段 0 与词法结构解（**阶段 0/1 已完工外审收口，2026-11-19**）、#127 阶段 1.5 时间表达式硬约束（**五批 TDD 完工入库，2026-11-19，全量 1364 绿**）、#128 时间解析 A1 原文邻接铁律（**已入库 `eff3e32`，grammar 4.0.0**）、#129 记忆排序化改造（**P1 完工，全量 1391 绿**）、#130 采用计数挂钩与 I10 重裁（**七批 TDD 完工，全量 1453 绿**）、#131 查询时间窗摘热路径降诊断留痕（**四批 TDD 完工，2026-11-20，全量 1454 绿、七变异全抓红、e10 误杀 4→0**）、#132 时间结构识别扩面（**2026-11-20 四批 TDD 完工入库，全量 1472 绿、六＋七变异两矩阵 13 条全抓红、e10 NONE→UNCERTAIN 20 题零误伤零假窗**：封闭相对跨度产 DAY 窗＋三枚新留痕 reason＋NONE 分层，lexicon 2.1.0／grammar 4.1.0、policy 不动）；**下一可分配空号暂按 #257**（取号前须复核 #133–#239 区间：其中 #134–#152、#163–#169、#174–#177、#180–#239 是否真空号尚未逐号核实，#230 已确认占用且封存见上方行；#240、#244–#256 已由本表占用），取号即在本表续行占位，禁止凭上一号线性 +1。
+
+> **【2026-11-30 回写登记（豆包执行，主控授权）】** L4 重设计批 1–9 机制定稿已随回写-Ⅰ～Ⅶ 七条追记入正文（落点：6.2 三空源／6.3 表清单／6.6 两段式检索＋两级判据＋IDF 冻结表／9.3 卷角色／12.4 信封 v2）；封存考试结论（预注册主终点 NOT-PASSED，correctRecall 20%<90%）与全链推送哈希（`31e1a05`→`8277d13`）见 STATUS 档 30。本次为文档回写不取新卡号（批 1–9 沿用 L4 施工单编号体系）。D-1/D-2 契约已获主控 2026-11-30 批准，落地施工后随实现回写（P-8）；幂等键三元组→四元组（P-9）须先走预注册修订程序（动承诺哈希 `84f3f089…`）再回写。
 
 ### 11.4.1 待建卡详表（#88–#117 共 30 张；#119 插队切片见末行）
 
@@ -1676,6 +1690,8 @@ SQLite 规定六张表（`src/memory/schema.ts`）：
 - **T7 可观测、可审计、状态不藏。** 写操作与受控敏感读留 append-only 痕；长任务有心跳；当前所处模式、规则版本、解析后的真实状态对她**完全可见**，不靠她试错探知，系统不对她装傻。
 
 ## 12.4 统一输出契约（所有工具的共同外壳）
+
+> **【2026-11-30 回写-Ⅲ：信封 v2 输出契约（批 6）】** L5 装配输出信封 v2：`verdict`（受控词表，裁-Ⅴ，复用不新增：found／found_with_caveat／empty_no_match 等）＋`payload`（含 nominees 等结构字段）＋`evidence`（evidenceWords／evidenceSources，结构字段非话术）＋`next_step`（机读枚举 action＋一句人话 hint，即本节 12.4(2)）＋`diagnostics?`＋`trace_id`。呈现纪律：状态靠信封结构表达（verdict／payload.nominees 是结构字段非话术），不靠话术。（依据：`src/assembly/index.ts:15-91`、`:119-172` verdictOf／summaryOf／next_step 映射；批 6 施工单。）
 
 ### （1）首字段必须是稳定可解析的判决
 
