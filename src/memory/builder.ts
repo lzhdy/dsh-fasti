@@ -180,6 +180,8 @@ interface CardRow {
   readonly cardId: string;
   readonly values: ReturnType<typeof cardValues>;
   readonly cueText: string;
+  readonly droppedTooLong: number;
+  readonly droppedH7: number;
 }
 
 /** 卡面总装 → 可落库行（content_hash 按 v2 十面签名）。 */
@@ -232,6 +234,8 @@ function materializeCard(
     values: cardValues(card),
     // 五源原文串 → bigram 单元序列（confirmedModelWords 本批恒 []）。
     cueText: bigramIndexTextOf(indexTextOf(card, [])),
+    droppedTooLong: face.droppedTooLong,
+    droppedH7: face.droppedH7,
   };
 }
 
@@ -381,9 +385,9 @@ export async function buildMemoryIndex(options: BuildOptions): Promise<BuildRepo
   const nowMs = options.nowMs ?? Date.now();
   const dataRoot = options.dataRoot;
   const layout = layoutOf(resolveDataRoot({ dataRoot }));
-  const outputDir = options.dryRun
-    ? fs.mkdtempSync(path.join(os.tmpdir(), 'fasti-shadow-'))
-    : path.join(layout.projection, 'memory-index');
+  // 真实 indexDir：决策账本/adoptions/miss 台账/diff 基线的唯一读取点。
+  // dry-run 与 apply 同输入（只读）——旧 builder §5 流 2 无条件回放口径，预演必须反映 apply 将产出的内容。
+  const realIndexDir = path.join(layout.projection, 'memory-index');
 
   const { events, experiences } = readSource(dataRoot);
   const experienceExists = (id: string): boolean => experiences.has(id);
@@ -413,24 +417,28 @@ export async function buildMemoryIndex(options: BuildOptions): Promise<BuildRepo
 
   let droppedTooLong = 0;
   let droppedH7 = 0;
-  const rows: Array<{ cardId: string; values: readonly (string | number | null)[] }> = [];
+  const rows: CardRow[] = [];
   for (const { event, anchors } of drafted) {
     const row = materializeCard(event, anchors, nowMs);
-    // 遥测从 card 的 keypointWords 计数回推不合适；改用 buildCardFace 同款再次读取（纯函数、零 IO）。
-    // 这里直接调用 deriveKeypointWords 以保持单一来源。
-    const face = buildCardFace(event);
-    droppedTooLong += face.droppedTooLong;
-    droppedH7 += face.droppedH7;
-    rows.push({ cardId: row.cardId, values: row.values });
+    droppedTooLong += row.droppedTooLong;
+    droppedH7 += row.droppedH7;
+    rows.push(row);
   }
 
-  // 决策回放与 adoption 折叠（apply 前在内存行上完成）。
-  if (!options.dryRun) {
-    replayDecisions(outputDir, rows);
-    replayAdoptions(outputDir, rows);
-  }
+  // 决策回放与 adoption 折叠（内存行上完成；dry-run 与 apply 同口径——无条件回放，
+  // 预演必须反映 apply 将产出的内容，否则 CLI「先预演再确认」的 diff 与卡片状态失真）。
+  replayDecisions(realIndexDir, rows);
+  replayAdoptions(realIndexDir, rows);
 
-  const shadowDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fasti-shadow-db-'));
+  // 影子位置（§4.6⑦ + charter §3.6）：dryRun 落 os.tmpdir()（真实根零触碰）；
+  // apply 落 realIndexDir 内临时目录——与目标同卷，rename 才是原子（跨卷 EXDEV 会直接失败）。
+  let shadowDir: string;
+  if (options.dryRun) {
+    shadowDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fasti-shadow-'));
+  } else {
+    ensureDir(realIndexDir);
+    shadowDir = fs.mkdtempSync(path.join(realIndexDir, '.shadow-'));
+  }
   try {
     // 影子库写入（card + FTS + meta stamp）。
     ensureDir(shadowDir);
@@ -454,15 +462,9 @@ export async function buildMemoryIndex(options: BuildOptions): Promise<BuildRepo
          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       );
       const ftsStmt = db.prepare('INSERT INTO mem_card_fts(card_id, cue_text) VALUES (?, ?)');
-      const cueById = new Map<string, string>();
-      for (const { event, anchors } of drafted) {
-        const row = materializeCard(event, anchors, nowMs);
-        cueById.set(row.cardId, row.cueText);
-      }
       for (const row of rows) {
         cardStmt.run(...row.values);
-        const cue = cueById.get(row.cardId);
-        if (cue !== undefined) ftsStmt.run(row.cardId, cue);
+        ftsStmt.run(row.cardId, row.cueText);
       }
       db.exec('COMMIT');
     } catch (error) {
@@ -473,14 +475,15 @@ export async function buildMemoryIndex(options: BuildOptions): Promise<BuildRepo
     }
 
     const after = readCardHashes(shadowDir);
-    const before = fs.existsSync(path.join(outputDir, MEMORY_INDEX_FILE))
-      ? readCardHashes(outputDir)
+    // diff 基线与 miss 台账一律读真实 indexDir（dry-run 的预演基线——与 apply 同输入）。
+    const before = fs.existsSync(path.join(realIndexDir, MEMORY_INDEX_FILE))
+      ? readCardHashes(realIndexDir)
       : [];
     const shadowDiff = diffOf(before, after);
 
     const fingerprint = computeTruthFingerprint(dataRoot);
     const policy = options.missRetention ?? { ...MISS_RETENTION_TMP_POLICY, asOfMs: nowMs };
-    const retention = retentionOf(outputDir, policy);
+    const retention = retentionOf(realIndexDir, policy);
 
     if (options.dryRun) {
       return {
@@ -497,13 +500,13 @@ export async function buildMemoryIndex(options: BuildOptions): Promise<BuildRepo
       };
     }
 
-    // apply：原子切换 + 账本追加一行。
-    atomicSwap(shadowDir, outputDir);
+    // apply：原子切换（同卷：影子在 realIndexDir 内）+ 账本追加一行。
+    atomicSwap(shadowDir, realIndexDir);
     // revision 单调递增：读既有账本最大 revision + 1（空账本从 1 起）。
-    const prior = readRevisionNumbers(outputDir);
+    const prior = readRevisionNumbers(realIndexDir);
     const revision = prior.length === 0 ? 1 : Math.max(...prior) + 1;
     const rowHashSum = sha256Hex(after.map((r) => `${r.cardId}:${r.hash}`).join('\n'));
-    appendRevision(outputDir, {
+    appendRevision(realIndexDir, {
       revision,
       slug: 'rebuild',
       at_ms: nowMs,
@@ -527,11 +530,11 @@ export async function buildMemoryIndex(options: BuildOptions): Promise<BuildRepo
       droppedTooLong,
       droppedH7,
       danglingAnchors,
-      outputDir,
+      outputDir: realIndexDir,
       missRetention: retention?.report,
     };
   } finally {
-    // 仅 apply 后清理空影子目录（文件已 rename 到 outputDir）；
+    // 仅 apply 后清理影子目录（文件已 rename 到 realIndexDir）；
     // dry-run 的影子目录是产物本身，必须留给调用方读取做 diff 断言。
     if (!options.dryRun) {
       try {
