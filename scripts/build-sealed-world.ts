@@ -1192,15 +1192,28 @@ export function buildSealedWorld(seed: number = SEALED_WORLD_SEED): SealedWorldB
 
 const SYNTHETIC_ROOT_MARKER = '.fasti-sealed-world.json';
 
+/**
+ * 卷角色（批 9-R4，方法论修复）：
+ *  - sealed：预注册冻结卷（seed 冻结，验收依据）——默认；
+ *  - dev：开发卷（可任意 seed，供参数调优／回归，**不得作为验收依据**）；
+ *  - val：验证卷（可任意 seed，用于交叉检验）；
+ *  - final：终验卷（新 seed，一次性验收，考后不得调参再考）。
+ * 纪律：dev/val 上做的一切改进，最终必须在 final 上一次性验收；sealed 卷已被历史调参消耗，
+ * 仅作历史对照不再作为验收依据（如实记录）。
+ */
+export type SealedRole = 'sealed' | 'dev' | 'val' | 'final';
+
 interface CliArgs {
   readonly out: string | undefined;
   readonly seed: number;
+  readonly role: SealedRole;
   readonly forceRebuild: boolean;
 }
 
 function parseArgs(argv: readonly string[]): CliArgs {
   let out: string | undefined;
   let seed = SEALED_WORLD_SEED;
+  let role: SealedRole = 'sealed';
   let forceRebuild = false;
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i]!;
@@ -1217,6 +1230,11 @@ function parseArgs(argv: readonly string[]): CliArgs {
       out = path.resolve(value);
     } else if (flag === '--seed') {
       seed = Number(value);
+    } else if (flag === '--role') {
+      if (value !== 'sealed' && value !== 'dev' && value !== 'val' && value !== 'final') {
+        throw new Error('--role 须为 sealed|dev|val|final');
+      }
+      role = value;
     } else {
       throw new Error(`未知参数 ${flag}`);
     }
@@ -1224,10 +1242,10 @@ function parseArgs(argv: readonly string[]): CliArgs {
   if (!Number.isInteger(seed) || seed <= 0) {
     throw new Error('--seed 须为正整数');
   }
-  if (seed !== SEALED_WORLD_SEED) {
-    throw new Error(`封存卷 seed 已冻结为 ${SEALED_WORLD_SEED}（预注册定值），不接受 --seed ${seed}`);
+  if (role === 'sealed' && seed !== SEALED_WORLD_SEED) {
+    throw new Error(`封存卷（role=sealed）seed 已冻结为 ${SEALED_WORLD_SEED}（预注册定值），不接受 --seed ${seed}；如需开发/验证/终验卷请显式 --role dev|val|final（不得作为预注册验收依据）`);
   }
-  return { out, seed, forceRebuild };
+  return { out, seed, role, forceRebuild };
 }
 
 function ensureFreshDir(dir: string, allowRebuild: boolean): void {
