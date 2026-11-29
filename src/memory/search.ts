@@ -230,13 +230,20 @@ function judgeCandidate(
     // 处理而非 fail-loud：IDF 表是「证据够不够」的评分器，不是「卡面合法性」的守卫——
     // 评分缺数据按 0 计（宁弃勿错），守卫职责留在卡面构建侧。
     if (termIdfTable !== null && termIdfTable !== undefined) {
-      const lexicalFields = words.map(({ word }) => word);
       const queryUnitSet = new Set(emitUnits(qNorm));
+      // 判定口径（批 9-R 修正，主控「一个字说两遍不等于两份证据」批示）：**卡内跨字段去重**——
+      // 同一 bigram 在多个字段重复出现只计一次权重；否则通用词在多字段出现会凑出假证据
+      //（实测：'每天' 在要点+时间两字段 → 权重翻倍越过 gate，提交完全不相关的卡）。
+      const seenGrams = new Set<string>();
+      // 索引期剔除纪律（业界调研 + 主控批准）：无区分度 bigram 不进证据判定——
+      // 等价 Lucene/ES 索引期 StopFilter，与本表同源（分析器一致纪律）。
+      const prunedSet = new Set(termIdfTable.prunedGrams ?? []);
       let weightSum = 0;
-      for (const word of lexicalFields) {
+      for (const { word } of words) {
         const units = new Set(emitUnits(normalizeLexicalText(word)));
         for (const gram of units) {
-          if (!queryUnitSet.has(gram)) continue;
+          if (!queryUnitSet.has(gram) || seenGrams.has(gram) || prunedSet.has(gram)) continue;
+          seenGrams.add(gram);
           const entry = termIdfTable.weights.find((w) => w.gram === gram);
           if (entry !== undefined) weightSum += entry.idf;
         }

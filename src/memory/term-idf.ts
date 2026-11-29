@@ -40,10 +40,27 @@ export interface FrozenTermIdfTable {
   readonly fieldDocumentCount: number;
   readonly fixedPointQ: number;
   readonly weights: readonly TermIdfWeightEntry[];
+  /**
+   * 无区分度 bigram 清单（批 9-R，主控批准 + 业界调研）：df/N ≥ pruneDfRatio 的单元在此列出，
+   * 验门证据判定跳过（等价索引期 StopFilter——Lucene/ES 分析器配置纪律的本地落法）。
+   * 留痕可审计：清单随表封存，「哪些词被剔除」永久可查（宁空勿错，不静默）。
+   */
+  readonly prunedGrams?: readonly string[];
 }
+
+/** 默认剔除比例（df/N ≥ 此值的 bigram 视为无区分度）。 */
+export const DEFAULT_PRUNE_DF_RATIO = 0.10;
+/**
+ * 剔除的最小语料规模（批 9-R）：df/N 统计在极小语料上失效——N=1 时任何词 df/N=1 会被全量剔除。
+ * 业界统计方法均需足够语料（Lucene 停用词用固定表正因此）；N 低于此值时**不剔除**（保守放行，
+ * 证据判定退回「≥1 词形」+ 密度门自然表现）。考场 N=280 正常生效。
+ */
+export const MIN_CORPUS_FOR_PRUNING = 100;
 
 export interface BuildTermIdfInput {
   readonly fieldDocuments: readonly string[];
+  /** 剔除阈值；缺省 DEFAULT_PRUNE_DF_RATIO。 */
+  readonly pruneDfRatio?: number;
 }
 
 /**
@@ -57,12 +74,15 @@ export function buildTermIdfTable(input: BuildTermIdfInput): FrozenTermIdfTable 
 
   const stats = collectBigramStats(fieldDocuments);
   const weights: TermIdfWeightEntry[] = [];
+  const pruned: string[] = [];
+  const pruneRatio = input.pruneDfRatio ?? DEFAULT_PRUNE_DF_RATIO;
   for (const [gram, df] of stats.documentFrequency) {
     // 批 9-R 公式修订（预注册修订主控批准）：裸 log(n/(df+1)) 在小库/全覆盖词上产生负值
     // （旧栈注释 TI-2 预告「夹 0 属调参变更须另走 §9」）——改 Lucene BM25 口径
     // log(1 + (n - df + 0.5)/(df + 0.5))：恒非负，通用词趋 0 稀有词走高（Lucene 官方文档核实）。
     const idf = Math.floor(IDF_FIXED_POINT_Q * Math.log(1 + (n - df + 0.5) / (df + 0.5)));
     weights.push({ gram, idf });
+    if (n >= MIN_CORPUS_FOR_PRUNING && df / n >= pruneRatio) pruned.push(gram);
   }
   weights.sort((a, b) => (a.gram < b.gram ? -1 : a.gram > b.gram ? 1 : 0));
 
@@ -71,6 +91,7 @@ export function buildTermIdfTable(input: BuildTermIdfInput): FrozenTermIdfTable 
     fieldDocumentCount: n,
     fixedPointQ: IDF_FIXED_POINT_Q,
     weights,
+    prunedGrams: pruned.sort(),
   };
 }
 
