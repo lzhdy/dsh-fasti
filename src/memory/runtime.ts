@@ -38,6 +38,7 @@ import {
 import type {
   AblationSwitches, TwoStageOutcome, TwoStageCandidateInput,
 } from './search.ts';
+import type { FrozenTermIdfTable } from './term-idf.ts';
 
 export type { StorePaths } from './store.ts';
 export type { MemoryObservationCounts } from './store.ts';
@@ -317,6 +318,12 @@ export function openMemoryRuntime(
         : resolveTimeConstraint(query.text, buildTimeAnchor(atMs));
       const timeWindow = query.ablation?.timeWindow === false ? null : windowOf(constraint);
 
+      // ── IDF 冻结表（批 9-R）：随库读出，证据判定按 IDF 加权（通用词自动降权）──
+      const termIdfRaw = reader.getMeta('term_idf');
+      const termIdfTable = termIdfRaw === null
+        ? null
+        : (JSON.parse(termIdfRaw) as FrozenTermIdfTable);
+
       // ── 第二段·验 + 排序（纯函数）──
       const outcome = runTwoStage({
         text: query.text,
@@ -327,6 +334,7 @@ export function openMemoryRuntime(
         vectorPathUsed,
         ...(query.ablation === undefined ? {} : { ablation: query.ablation }),
         timeWindow,
+        ...(termIdfTable === null ? {} : { termIdfTable }),
       });
 
       // ── 反哺·漏召台账（nominee 零写入；no-match/abstain 两态分记）──

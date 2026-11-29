@@ -34,6 +34,7 @@ import type { EmbeddingPort } from './embedding-port.ts';
 import { buildCardFace } from './card-derive.ts';
 import { appendRevision, readDecisions, readRevisions } from './ledger.ts';
 import { computeCardContentHash, deriveCardId } from './lexical.ts';
+import { buildTermIdfTable } from './term-idf.ts';
 import { MemoryAnchorDanglingError } from './memory-errors.ts';
 import { computeMissRetention, MISS_RETENTION_TMP_POLICY } from './miss-retention.ts';
 import type { MissRetentionPolicy, MissRetentionResult, MissRetentionRow } from './miss-retention.ts';
@@ -480,6 +481,18 @@ export async function buildMemoryIndex(options: BuildOptions): Promise<BuildRepo
     rows.push(row);
   }
 
+  // ── IDF 冻结表（批 9-R）：卡面五源词形串为字段文档语料，随库生成随库 stamp ──
+  // 通用词自动降权（词越常见权重越趋零）——验门证据判定按 IDF 加权（search 层消费）。
+  // 列序=cardValues：7 keypoint/8 entity/9 action/10 time/11 her（0 基）。
+  const fieldDocs = rows.map((row) => {
+    return [7, 8, 9, 10, 11]
+      .map((idx) => String(row.values[idx]))
+      .map((j) => { try { return (JSON.parse(j) as string[]).join(' '); } catch { return ''; } })
+      .filter((s) => s !== '')
+      .join(' ');
+  });
+  const termIdfTable = buildTermIdfTable({ fieldDocuments: fieldDocs });
+
   // 决策回放与 adoption 折叠（内存行上完成；dry-run 与 apply 同口径——无条件回放，
   // 预演必须反映 apply 将产出的内容，否则 CLI「先预演再确认」的 diff 与卡片状态失真）。
   replayDecisions(realIndexDir, rows);
@@ -522,6 +535,8 @@ export async function buildMemoryIndex(options: BuildOptions): Promise<BuildRepo
       );
       upsert.run('schema_version', String(MEMORY_SCHEMA_VERSION));
       upsert.run('card_schema', CARD_SCHEMA_TAG);
+      // IDF 冻结表随库 stamp（批 9-R）：换库重建即重算，读侧经 termIdfTable() 取。
+      upsert.run('term_idf', JSON.stringify(termIdfTable));
       db.exec('DELETE FROM mem_card_fts');
       const cardStmt = db.prepare(
         `INSERT INTO mem_card(card_id, event_id, event_version, anchor_json, channel, gist,

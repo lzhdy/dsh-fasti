@@ -18,6 +18,8 @@
 
 import { normalizeBigramText, emitUnits } from './bigram.ts';
 import { memoryStrength, normalizeLexicalText } from './lexical.ts';
+
+import type { FrozenTermIdfTable } from './term-idf.ts';
 import type { MemoryCard } from './types.ts';
 
 // ── 冻结常量（修订走预注册程序，主控三轮质询定值）────────────────────────
@@ -32,6 +34,14 @@ import type { MemoryCard } from './types.ts';
  * 留痕：t-calibration.json（v2 三类分布）＋t-final.json（定值依据）。历史值 0.70→0.65→0.46。
  */
 export const NOMINEE_SIMILARITY_T = 0.46;
+
+/**
+ * 证据判定 IDF 门（批 9-R，预注册修订主控批准）：hit 判据从「≥1 词形字面证据」收紧为
+ * 「候选卡与查询共享 bigram 的 IDF 加权和 ≥ IDF_EVIDENCE_GATE」——通用词（df 高）权重趋零
+ * 自动跳过，特征词撑起证据（Lucene/ES BM25 业界标准，term-idf.ts 整数定点实现）。
+ * 定值程序：随考场金标分布实测校准（与 NOMINEE_SIMILARITY_T 同程序）；留痕 t-final.json。
+ */
+export const IDF_EVIDENCE_GATE = 10;
 
 /** 消融开关：只减不加（值为 false 的源被关闭）；缺省空＝全开＝生产行为。 */
 export interface AblationSwitches {
@@ -124,6 +134,8 @@ export interface TwoStageInput {
   readonly ablation?: AblationSwitches;
   /** 应用的时间窗（半开 [startMs,endMs)）；null=无窗。 */
   readonly timeWindow?: readonly [number, number] | null;
+  /** IDF 冻结表（批 9-R）：随库生成；null=无表（证据判定退回「≥1 词形」旧口径）。 */
+  readonly termIdfTable?: FrozenTermIdfTable | null;
 }
 
 // ── 纯函数工具 ────────────────────────────────────────────────────────────
@@ -198,6 +210,7 @@ function judgeCandidate(
   vectorScore: number | null,
   vectorPathUsed: boolean,
   ablation: AblationSwitches | undefined,
+  termIdfTable: FrozenTermIdfTable | null | undefined,
 ): Verdict {
   const evidenceWords: string[] = [];
   const evidenceSources: string[] = [];
@@ -210,6 +223,29 @@ function judgeCandidate(
     }
   }
   if (evidenceWords.length > 0) {
+    // 批 9-R：有词形命中 → 按 IDF 加权和判定「够了没有」（通用词贡献趋零，特征词撑证据）。
+    // 无表（旧库/降级）退回「≥1 词形」旧口径——行为兼容。
+    // 词形集不在快照时（表与卡面不同源——如探针 query bigram 不在卡面语料）按未知单元=0 权重
+    // 处理而非 fail-loud：IDF 表是「证据够不够」的评分器，不是「卡面合法性」的守卫——
+    // 评分缺数据按 0 计（宁弃勿错），守卫职责留在卡面构建侧。
+    if (termIdfTable !== null && termIdfTable !== undefined) {
+      const lexicalFields = words.map(({ word }) => word);
+      const queryUnitSet = new Set(emitUnits(qNorm));
+      let weightSum = 0;
+      for (const word of lexicalFields) {
+        const units = new Set(emitUnits(normalizeLexicalText(word)));
+        for (const gram of units) {
+          if (!queryUnitSet.has(gram)) continue;
+          const entry = termIdfTable.weights.find((w) => w.gram === gram);
+          if (entry !== undefined) weightSum += entry.idf;
+        }
+      }
+      if (weightSum < IDF_EVIDENCE_GATE) {
+        // IDF 和不足：有词形但都是通用词——不构成证据（宁弃勿错）。
+        const hint = card === undefined ? [] : collectHint(qNorm, forms, ablation);
+        return { state: 'rejected', evidenceWords: [], evidenceSources: [], hint, reasons: ['idf-below-gate'] };
+      }
+    }
     return { state: 'hit', evidenceWords, evidenceSources, hint: [], reasons: [] };
   }
 
@@ -327,6 +363,7 @@ export function runTwoStage(input: TwoStageInput): TwoStageOutcome {
     const verdict = judgeCandidate(
       normalizeLexicalText(input.text), card, input.wordForms.get(c.cardId),
       c.vectorScore, vectorPathUsed, ablation,
+      input.termIdfTable,
     );
     if (verdict.state === 'hit') {
       accepted.push({
