@@ -6,8 +6,8 @@
  *  - 闸门是唯一准入判据，模型输出只是输入原料；任一闸不过 → 不进提议区，落遥测计数；
  *  - 写路径默认关闭：本模块只回 admitted 行集合 + stats，不创建/接线任何生产 INSERT；
  *  - G-6 敏感筛分期预留：droppedSensitive 恒 0，本模块不自造敏感词表（shadow-word-log.ts:16 口径）；
- *  - G-8 键形无关：幂等键由调用方铸造为输入，闸门内不构造键（现行三元组 lexical.modelWordId，
- *    四元组修订案草稿待批未执行，见契约 §4）。
+ *  - G-8 键形无关：幂等键由调用方铸造为输入，闸门内不构造键（四元组 lexical.modelWordId，
+ *    与影子日志 shadowWordIdOf 同口径，见契约 §4 修订案）。
  *
  * 双通道差别化（契约 §2，解冻材料 §3.3 定值，不可合并）：
  *  - model-keyword：过 G-1~G-8 全部（含 G-7 锚定硬闸，防幻觉词）；
@@ -34,7 +34,7 @@ export type DroppedReason =
 
 /** 提议候选（id 由调用方铸造；闸门内不构造幂等键）。 */
 export interface ProposalCandidateInput {
-  /** 幂等键（键形无关：现行三元组 lexical.modelWordId 给出；本模块只消费字符串）。 */
+  /** 幂等键（键形无关：四元组 lexical.modelWordId 给出；本模块只消费字符串）。 */
   readonly id: string;
   readonly cardId: string;
   readonly eventId: string;

@@ -428,6 +428,8 @@ const ASSEMBLY_VALUE_ALLOWLIST: Record<string, ReadonlySet<string>> = {
   // #127 阶段 1.5：装配层组 Anchor、编译时间信封仅允许命名引用这两个值符号。
   'time-lexicon': new Set(['TIME_ASSET_VERSIONS']),
   'time-resolve': new Set(['resolveTimeConstraint']),
+  // D-1 接线批：装配层仅值引用引句证据编排纯函数；端口/证据类型为 import type，豁免白名单。
+  'quote-evidence': new Set(['attachQuotes']),
 };
 
 /** 装配层禁止的内置模块（不得自开连接/直开文件，N1）。 */

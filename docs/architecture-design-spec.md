@@ -1340,6 +1340,9 @@ SQLite 规定六张表（`src/memory/schema.ts`）：
 
 > **【2026-11-30 回写登记（豆包执行，主控授权）】** L4 重设计批 1–9 机制定稿已随回写-Ⅰ～Ⅶ 七条追记入正文（落点：6.2 三空源／6.3 表清单／6.6 两段式检索＋两级判据＋IDF 冻结表／9.3 卷角色／12.4 信封 v2）；封存考试结论（预注册主终点 NOT-PASSED，correctRecall 20%<90%）与全链推送哈希（`31e1a05`→`8277d13`）见 STATUS 档 30。本次为文档回写不取新卡号（批 1–9 沿用 L4 施工单编号体系）。D-1/D-2 契约已获主控 2026-11-30 批准，落地施工后随实现回写（P-8）；幂等键三元组→四元组（P-9）须先走预注册修订程序（动承诺哈希 `84f3f089…`）再回写。
 
+> **【2026-11-30 P-9 修订落地登记（工位 5，主控批准「可」）】** 幂等键三元组→四元组的预注册修订程序已走完：封存稿 §3.1 改为四元组 `(event_id, event_version, word_norm, origin)`，修订前原文与旧承诺哈希 `84f3f08916dbabb0f5dd66a384007abcb4fa1e8dec4767d7178739d7c927bcb9` 在稿内 blockquote 留痕；修订后全文 sha256＝`d8e84f27e92db13c6d1f1edb0d30929766741ddde21a5b5042546bb0227e639e`（问题清单 G6 段与 STATUS 档 31 登记）。代码侧 `modelWordId` 四元组管道口径与 `shadowWordIdOf` 逐字同口径；G-8 键形无关、零行为改动；提议区写路径仍默认关闭、`confirmed` 恒 0。
+> **【2026-11-30 P-8 接线批落地登记（工位 6，主控批准「可」）】** D-1 引句证据接口接线批已落地：`HttpQuoteSelectorPort` 三态降级（未配置／超时／报错，降级信封与无端口基线逐字节一致，EQ-2/EQ-5 锁死）；装配层受控挂载 `quoteEvidence` 仅随 accepted hit 卡（EQ-1/3/4）；M6 白名单与信封断言同步（tests/memory/schema.test.ts:432-434）；G1 无环门零削弱（quote-evidence.ts 仍零 import 纯 leaf，装配侧仅 `import type`＋`attachQuotes` 值引用）。D-2 提议区与闸门（proposal-gates.ts，G-1~G-8＋守恒遥测）结构锁就位、生产零接线，写路径默认关闭、`confirmed` 恒 0，接线硬前置＝解冻程序（未启动、未授权）。生产默认关闭（工厂 DI 未暴露 quoteSelector）。**挂账（勿忘）**：①HTTP wire 报文临时口径，待后端联调定案；②工厂 quoteSelector DI 透传，待生产批准时补；③「未配置端口不记 quoteRerankUnavailable」现状口径待主控裁定。依据：src/memory/quote-evidence.ts:300-375、src/assembly/memory-tools.ts:422-426。
+
 ### 11.4.1 待建卡详表（#88–#117 共 30 张；#119 插队切片见末行）
 
 依赖读法：`Y 等 X` 即 Y 的前置是 X；"X 等它"表示 X 要等本卡完成。阶段：①待立项＝方向已定但未立项；③待④方案＝设计已定、待实现方案；③定稿＝设计定稿、优先排实现方案；④实现完成＝TDD 红绿全过、`npm run verify` 全绿、待主控验收（状态仍记 `pending`，验收通过才可改状态）；主控验收通过后记「④实现完成·已验收」并括注实际可验范围（如 #115：off／shadow 可验，on 态生产写随 #90 放开），验收不等于上生产，状态列不随验收自动翻 `done`。

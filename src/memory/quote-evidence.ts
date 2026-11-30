@@ -216,3 +216,176 @@ export async function attachQuotes(
     },
   };
 }
+
+// ── HTTP/Cross-Encoder 适配（契约 §5 端口形状；报文映射为临时口径，进度件 §2.4 挂起待批）──
+
+/** 适配层不可用原因码（受控词表；不写原始端口报文/查询原文）。 */
+export type QuoteSelectorUnavailableReason =
+  /** 端口未配置/未挂载（baseUrl 为空）。 */
+  | 'not-configured'
+  /** AbortSignal 超时中断。 */
+  | 'timeout'
+  /** 非 2xx 响应。 */
+  | 'http-status'
+  /** 响应体非合法 JSON / selections 形状畸形。 */
+  | 'bad-response'
+  /** 网络异常或运行时无可用 fetch。 */
+  | 'network';
+
+/**
+ * 引句端口不可用错误；装配主链捕获后降级为省略 quoteEvidence，不向上抛出、不伪造引句。
+ */
+export class QuoteSelectorUnavailableError extends Error {
+  readonly reason: QuoteSelectorUnavailableReason;
+
+  constructor(
+    reason: QuoteSelectorUnavailableReason,
+    message: string,
+    options?: { readonly cause?: unknown },
+  ) {
+    super(message, options);
+    this.name = 'QuoteSelectorUnavailableError';
+    this.reason = reason;
+  }
+}
+
+/** 最小响应面（与全局 fetch 结构兼容；测试桩只需 ok/status/json）。 */
+export interface FetchResponseLike {
+  readonly ok: boolean;
+  readonly status: number;
+  json(): Promise<unknown>;
+}
+
+/** 最小 fetch 面：测试可注入纯函数桩，绝不起真实 socket；缺省取全局 fetch。 */
+export type FetchImpl = (
+  input: string,
+  init: {
+    readonly method: string;
+    readonly signal?: AbortSignal;
+    readonly headers: Record<string, string>;
+    readonly body: string;
+  },
+) => Promise<FetchResponseLike>;
+
+const DEFAULT_QUOTE_SELECTOR_TIMEOUT_MS = 10_000;
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof Error && error.name === 'AbortError';
+}
+
+function resolveGlobalFetch(): FetchImpl {
+  const global = globalThis as { fetch?: typeof fetch };
+  if (typeof global.fetch !== 'function') {
+    throw new QuoteSelectorUnavailableError('network', '当前运行时没有可用的全局 fetch，请经 fetchImpl 注入');
+  }
+  return global.fetch as unknown as FetchImpl;
+}
+
+/** HTTP 适配构造入参；fetchImpl 注入后测试零真实网络。 */
+export interface HttpQuoteSelectorOptions {
+  readonly modelId: string;
+  /** 端点基址；空串/未配 → availability 为 unavailable(not-configured)。 */
+  readonly baseUrl: string;
+  readonly apiKey?: string;
+  readonly timeoutMs?: number;
+  readonly fetchImpl?: FetchImpl;
+}
+
+/**
+ * Cross-Encoder/HTTP 引句选择端口适配（契约 §5）。
+ * 只读卡面句、只回下标；端口自身不产出任何分数。
+ * 三态降级：not-configured（未配置）/ timeout（超时）/ http-status·bad-response·network（报错），
+ * 均以 QuoteSelectorUnavailableError 抛出，由 attachQuotes 兜底捕获降级。
+ */
+export class HttpQuoteSelectorPort implements QuoteSelectorPort {
+  readonly modelId: string;
+  private readonly baseUrl: string;
+  private readonly apiKey: string | undefined;
+  private readonly timeoutMs: number;
+  private readonly fetchImpl: FetchImpl;
+
+  constructor(options: HttpQuoteSelectorOptions) {
+    this.modelId = options.modelId;
+    this.baseUrl = options.baseUrl.trim();
+    this.apiKey = options.apiKey;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_QUOTE_SELECTOR_TIMEOUT_MS;
+    this.fetchImpl = options.fetchImpl ?? resolveGlobalFetch();
+  }
+
+  availability(): { readonly state: 'available' | 'unavailable'; readonly reason?: string; readonly modelId?: string } {
+    if (this.baseUrl === '') {
+      return { state: 'unavailable', reason: 'not-configured' };
+    }
+    return { state: 'available', modelId: this.modelId };
+  }
+
+  async selectQuotes(
+    query: string,
+    cards: ReadonlyArray<{ readonly cardId: string; readonly sentences: readonly string[] }>,
+  ): Promise<ReadonlyMap<string, number>> {
+    const headers: Record<string, string> = { 'content-type': 'application/json' };
+    if (this.apiKey !== undefined) {
+      headers.authorization = `Bearer ${this.apiKey}`;
+    }
+    const body = JSON.stringify({
+      model: this.modelId,
+      query,
+      cards: cards.map((c) => ({ cardId: c.cardId, sentences: c.sentences })),
+    });
+    const signal = AbortSignal.timeout(this.timeoutMs);
+
+    let response: FetchResponseLike;
+    try {
+      response = await this.fetchImpl(this.baseUrl, { method: 'POST', signal, headers, body });
+    } catch (error) {
+      if (isAbortError(error)) {
+        throw new QuoteSelectorUnavailableError(
+          'timeout',
+          `引句选择端口超时（>${this.timeoutMs}ms 未返回，已中断）`,
+          { cause: error },
+        );
+      }
+      throw new QuoteSelectorUnavailableError('network', '引句选择端口网络异常', { cause: error });
+    }
+
+    if (!response.ok) {
+      throw new QuoteSelectorUnavailableError(
+        'http-status',
+        `引句选择端口返回非 2xx（status=${response.status}）`,
+      );
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = await response.json();
+    } catch (error) {
+      throw new QuoteSelectorUnavailableError(
+        'bad-response',
+        '引句选择端口响应体非合法 JSON',
+        { cause: error },
+      );
+    }
+
+    const selections = normalizeSelections(parsed);
+    if (selections === null) {
+      throw new QuoteSelectorUnavailableError('bad-response', '引句选择端口响应体 selections 形状非法');
+    }
+    return selections;
+  }
+}
+
+/** 校验响应体 selections；任何畸形项 → null（由调用方按 bad-response 降级）。 */
+function normalizeSelections(parsed: unknown): ReadonlyMap<string, number> | null {
+  if (parsed === null || typeof parsed !== 'object') return null;
+  const record = parsed as { readonly selections?: unknown };
+  if (!Array.isArray(record.selections)) return null;
+  const map = new Map<string, number>();
+  for (const item of record.selections) {
+    if (item === null || typeof item !== 'object') return null;
+    const entry = item as { readonly cardId?: unknown; readonly index?: unknown };
+    const index: unknown = entry.index;
+    if (typeof entry.cardId !== 'string' || typeof index !== 'number' || !Number.isInteger(index)) return null;
+    map.set(entry.cardId, index);
+  }
+  return map;
+}

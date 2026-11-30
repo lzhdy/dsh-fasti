@@ -76,12 +76,17 @@ export function computeCardContentHash(input: {
 }
 
 /**
- * model_words 幂等键（预注册封存稿 §3.1 定值，三元组，**不含 event_version**）。
- * 旧施工单草稿曾含 event_version（四元组）与封存稿冲突，依底稿 v2.0「冲突以封存稿为准」
- * 及主控 2026-11-28 裁定改回三元组。
+ * model_words 幂等键（预注册封存稿 §3.1 修订后定值，四元组）。
+ * 口径与影子日志 shadowWordIdOf 一致：event_id|event_version|word_norm|origin 管道拼接；
+ * 事件新版本产生新键，旧版本行按 event_version 标记作废（封存稿 §3.3）。
  */
-export function modelWordId(eventId: string, wordNorm: string, origin: string): string {
-  return sha256Hex(JSON.stringify([eventId, wordNorm, origin])).slice(0, 32);
+export function modelWordId(
+  eventId: string,
+  eventVersion: number,
+  wordNorm: string,
+  origin: string,
+): string {
+  return sha256Hex(`${eventId}|${eventVersion}|${wordNorm}|${origin}`).slice(0, 32);
 }
 
 /**

@@ -25,6 +25,7 @@ import { normalizeLexicalText, humanTimeLabel } from '../memory/lexical.ts';
 import type { RuntimeMemoryHandle, RuntimeSearchQuery } from '../memory/runtime.ts';
 import type { TwoStageOutcome, AcceptedCard, NomineeCard } from '../memory/search.ts';
 import type { MemoryCard } from '../memory/types.ts';
+import type { QuoteEvidence } from '../memory/quote-evidence.ts';
 
 // ── 信封 v2 类型（正本 12.4 标准输出契约）─────────────────────────────────
 
@@ -43,6 +44,8 @@ export interface ResultCard {
   readonly timeLabel: string;
   readonly herMarked: boolean;
   readonly vectorScore: number | null;
+  /** D-1 逐字引句证据；仅 hit 卡携带、校验通过才出现；端口不可用时整字段缺席。 */
+  readonly quoteEvidence?: QuoteEvidence;
 }
 
 export interface NomineeView {
@@ -86,6 +89,10 @@ export interface MemorySearchEnvelope {
     readonly degraded: true;
     readonly vectorPathReason: string;
     readonly remedy: Remedy;
+    /** D-1 引句端口不可用（未部署/超时/报错）；证据整体缺席，仅诊断记位。 */
+    readonly quoteRerankUnavailable?: boolean;
+    /** D-1 校验不通过被丢弃的引句条数（不降级近似匹配）。 */
+    readonly quoteRejectedByVerification?: number;
   };
   readonly episode?: EpisodeSummary;
   readonly trace_id: string;
@@ -186,7 +193,11 @@ export function nextStepOf(outcome: TwoStageOutcome): { action: NextStepAction; 
 }
 
 /** AcceptedCard → ResultCard（纯白名单投影；herMarked=her 源证据）。 */
-export function resultCardOf(a: AcceptedCard, atMs: number): ResultCard {
+export function resultCardOf(
+  a: AcceptedCard,
+  atMs: number,
+  evidence?: QuoteEvidence,
+): ResultCard {
   return {
     cardId: a.card.cardId,
     status: 'active',
@@ -198,6 +209,7 @@ export function resultCardOf(a: AcceptedCard, atMs: number): ResultCard {
     timeLabel: humanTimeLabel(a.card.occurredMs, atMs),
     herMarked: a.evidenceSources.includes('her'),
     vectorScore: a.vectorScore,
+    ...(evidence === undefined ? {} : { quoteEvidence: evidence }),
   };
 }
 
@@ -238,6 +250,12 @@ export interface EnvelopeBuildInput {
   readonly episode?: EpisodeSummary;
   readonly summaryOverride?: string;
   readonly interpretationOverride?: string;
+  /** D-1 引句证据按 cardId 归位；缺省/空 Map → 信封不挂任何 quoteEvidence。 */
+  readonly quoteEvidenceByCard?: ReadonlyMap<string, QuoteEvidence>;
+  /** D-1 引句端口不可用诊断位（仅已配置端口降级时记位）。 */
+  readonly quoteRerankUnavailable?: boolean;
+  /** D-1 引句校验拒绝计数（>0 才随诊断携带）。 */
+  readonly quoteRejectedByVerification?: number;
 }
 
 /** TwoStageOutcome → 信封 v2（纯函数；limit 只投影 results，nominees 不截断）。 */
@@ -245,7 +263,10 @@ export function toEnvelope(input: EnvelopeBuildInput): MemorySearchEnvelope {
   const { outcome, atMs, channel } = input;
   const verdict = verdictOf(outcome);
   const normalizedLimit = normalizeGatedSearchLimit(input.limit);
-  const allResults = outcome.accepted.map((a) => resultCardOf(a, atMs));
+  const evidenceByCard = input.quoteEvidenceByCard ?? new Map<string, QuoteEvidence>();
+  const allResults = outcome.accepted.map((a) =>
+    resultCardOf(a, atMs, evidenceByCard.get(a.card.cardId)),
+  );
   const results = normalizedLimit === undefined ? allResults : allResults.filter((_, i) => i < normalizedLimit);
   const truncated = results.length < allResults.length;
   const total = allResults.length;
@@ -275,13 +296,19 @@ export function toEnvelope(input: EnvelopeBuildInput): MemorySearchEnvelope {
       ledger: input.ledger,
     },
     next_step: nextStepOf(outcome),
-    ...(input.vectorPathReason === null
+    ...(input.vectorPathReason === null && input.quoteRerankUnavailable !== true
+      && (typeof input.quoteRejectedByVerification !== 'number'
+        || input.quoteRejectedByVerification <= 0)
       ? {}
       : {
           diagnostics: {
             degraded: true as const,
-            vectorPathReason: input.vectorPathReason,
+            vectorPathReason: input.vectorPathReason ?? '',
             remedy: 'use_alternative' as Remedy,
+            ...(input.quoteRerankUnavailable === true ? { quoteRerankUnavailable: true as const } : {}),
+            ...(typeof input.quoteRejectedByVerification === 'number' && input.quoteRejectedByVerification > 0
+              ? { quoteRejectedByVerification: input.quoteRejectedByVerification }
+              : {}),
           },
         }),
     ...(input.episode === undefined ? {} : { episode: input.episode }),

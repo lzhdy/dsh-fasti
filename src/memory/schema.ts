@@ -83,11 +83,10 @@ CREATE VIRTUAL TABLE IF NOT EXISTS mem_card_fts USING fts5(
 /**
  * 词级模型派生词生命周期表（双通道：keywords／synonyms）。
  *
- * 幂等键按《预注册封存稿》§3.1 定值 = (event_id, word_norm, origin) 三元组，
- * **不含 event_version** —— 封存稿 §3.3「事件产生新版本 → 旧待确认词作废、随新版本重产」
- * 保证该三元组在任一时刻唯一。施工单 §2.3 草稿注释曾含 event_version（四元组），
- * 与封存稿冲突，依底稿 v2.0「与封存稿冲突以封存稿为准」及主控 2026-11-28 裁定，改回三元组；
- * event_version / source_event_version 仍作为行字段保留，供版本绑定作废与来源溯源使用。
+ * 幂等键按《预注册封存稿》§3.1（修订后）定值 = (event_id, event_version, word_norm, origin)
+ * 四元组 —— 封存稿 §3.3「事件产生新版本 → 旧待确认词作废、随新版本重产」；
+ * 新版本候选产生新键，旧版本行按 event_version 标记作废。
+ * event_version / source_event_version 作为行字段保留，供版本绑定作废与来源溯源使用。
  *
  * `origin` 是词级 provenance（拍-Ⅸ），与决策行的 `source`／`initiator` 互不覆盖；
  * `same_origin` 是派生布尔（产出指纹==确认指纹），与 `self_review` 不同物。

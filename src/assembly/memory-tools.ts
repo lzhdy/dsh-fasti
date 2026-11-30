@@ -32,6 +32,8 @@ import type {
   SerialMap,
 } from '../memory/types.ts';
 import type { RuntimeMemoryHandle, RuntimeSearchQuery } from '../memory/runtime.ts';
+import { attachQuotes } from '../memory/quote-evidence.ts';
+import type { QuoteEvidence, QuoteSelectorPort } from '../memory/quote-evidence.ts';
 
 /** 功能开关三态（默认 off 由宿主配置决定，内核不内置默认值以外的状态分支）。 */
 export type MemoryGateMode = 'off' | 'shadow' | 'on';
@@ -155,6 +157,11 @@ export interface CreateMemoryToolsDeps {
    * 内核不内置任何通道字面量；recordMiss 落账 channel 逐字透传该值。
    */
   readonly missChannel: string;
+  /**
+   * D-1 引句选择端口；缺省（undefined）= 特性未接线，信封零增量。
+   * 显式 null 或端口降级 → 证据缺席，仅 diagnostics 记位；nominee/rejected 不回挂。
+   */
+  readonly quoteSelector?: QuoteSelectorPort | null;
 }
 
 function parseStringArray(json: string): readonly string[] {
@@ -402,6 +409,24 @@ export function createMemoryTools(deps: CreateMemoryToolsDeps): MemoryTools {
       }
       const outcome = merged as TwoStageOutcome;
 
+      // D-1 引句证据：仅对已判定 hit 的卡面附加；端口未注入（undefined）= 特性未接线，
+      // 信封零增量；显式注入后无论可用/降级，证据只挂在 accepted 卡上。
+      let quoteEvidenceByCard: ReadonlyMap<string, QuoteEvidence> | undefined;
+      let quoteRerankUnavailable: boolean | undefined;
+      let quoteRejectedByVerification: number | undefined;
+      if (deps.quoteSelector !== undefined) {
+        const acceptedFaces = outcome.accepted.map((a) => ({
+          cardId: a.card.cardId,
+          keypointWordsJson: a.card.keypointWordsJson,
+        }));
+        const quoteResult = await attachQuotes(input.text, acceptedFaces, deps.quoteSelector ?? null);
+        quoteEvidenceByCard = quoteResult.evidenceByCard;
+        quoteRerankUnavailable = quoteResult.telemetry.quoteRerankUnavailable ? true : undefined;
+        quoteRejectedByVerification = quoteResult.telemetry.quoteRejectedByVerification > 0
+          ? quoteResult.telemetry.quoteRejectedByVerification
+          : undefined;
+      }
+
       // 情节级一次 miss（终态 no-match/abstain；nominee/hit 不记）。
       // 单查询（无变体）时 runtime 已记，此处不重复——只多变体情节统一记一条。
       if (episodeBase !== undefined && (outcome.status === 'no-match' || outcome.status === 'abstain')) {
@@ -421,6 +446,9 @@ export function createMemoryTools(deps: CreateMemoryToolsDeps): MemoryTools {
         ledger: episode === undefined ? 'recorded' : 'skipped-episode',
         ...(input.limit === undefined ? {} : { limit: input.limit }),
         ...(episode === undefined ? {} : { episode }),
+        ...(quoteEvidenceByCard === undefined ? {} : { quoteEvidenceByCard }),
+        ...(quoteRerankUnavailable === undefined ? {} : { quoteRerankUnavailable }),
+        ...(quoteRejectedByVerification === undefined ? {} : { quoteRejectedByVerification }),
       });
       return finalEnvelope;
     },

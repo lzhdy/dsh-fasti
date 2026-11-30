@@ -180,19 +180,21 @@ function handleForDb(indexDir: string): DatabaseSync {
   return new DatabaseSync(path.join(indexDir, 'memory-index.sqlite'));
 }
 
-test('model_words：幂等键三元组（不含 event_version）、双 origin 枚举、位校验', async () => {
+test('model_words：幂等键四元组（含 event_version）、双 origin 枚举、位校验', async () => {
   await withTempRoot(async (root) => {
     const indexDir = path.join(root, 'projection', 'memory-index');
     const handle = openMemoryWrite({ indexDir });
     try {
       const db = handleForDb(indexDir);
       try {
-        const id = modelWordId('ev1', '荷花', 'model-keyword');
+        const id = modelWordId('ev1', 1, '荷花', 'model-keyword');
         assert.equal(id.length, 32);
-        // 预注册封存稿 §3.1：三元组，换事件版本不改 id
-        assert.equal(modelWordId('ev1', '荷花', 'model-keyword'), id);
-        assert.notEqual(modelWordId('ev1', '荷花', 'model-synonym'), id);
-        assert.notEqual(modelWordId('ev2', '荷花', 'model-keyword'), id);
+        // 预注册封存稿 §3.1（修订后）：四元组，同四元组重复导入落同一行；
+        // 换 event_version → 新键；换 origin → 新键；换 event_id → 新键
+        assert.equal(modelWordId('ev1', 1, '荷花', 'model-keyword'), id);
+        assert.notEqual(modelWordId('ev1', 1, '荷花', 'model-synonym'), id);
+        assert.notEqual(modelWordId('ev2', 1, '荷花', 'model-keyword'), id);
+        assert.notEqual(modelWordId('ev1', 2, '荷花', 'model-keyword'), id);
 
         const insert = db.prepare(
           `INSERT INTO model_words(id, card_id, event_id, event_version, origin, word, word_norm,
@@ -203,8 +205,8 @@ test('model_words：幂等键三元组（不含 event_version）、双 origin �
           insert.run(idv, 'mc_v2_test', 'ev1', ev, origin, '荷花', '荷花', 'h', cv, 0, 0, ev, 1);
         };
         run(id);
-        // 同三元组重复导入（不同 event_version）→ 主键冲突，不产生第二行
-        assert.throws(() => run(id, 'model-keyword', 2), /UNIQUE|PRIMARY/);
+        // 同四元组重复导入 → 主键冲突，不产生第二行；不同 event_version 为不同键，不冲突
+        assert.throws(() => run(id, 'model-keyword', 1), /UNIQUE|PRIMARY/);
         const rows = db.prepare('SELECT COUNT(*) AS n FROM model_words').get() as { n: number };
         assert.equal(rows.n, 1, '幂等键必须保证单行');
         assert.throws(() => run('mw_bad', 'hallucination'), /CHECK/);
