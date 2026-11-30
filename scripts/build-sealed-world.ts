@@ -89,7 +89,103 @@ function rint(rng: Rng, lo: number, hi: number): number {
 function pick<T>(rng: Rng, items: readonly T[]): T {
   return items[Math.floor(rng() * items.length)]!;
 }
-const WEEKDAYS = ['周一', '周二', '周三', '周四', '周五'] as const;
+// ── 骨架词槽位池（工位 4 修复：每池 ≥ VARIANTS_PER_TEMPLATE，按变体序唯一分配，跨变体零复用）──
+
+// 池约定：前 10 位＝金标半池（gold，variantIdx 直取），后 10 位＝近邻半池（neighbor，variantIdx+10 直取）；
+// 两半池字面互不相交，保证跨变体全量零复用、族内金标/近邻可判别。
+
+/** 时段/星期槽（tpl3 报价单、tpl6 面试、tpl12 装修）。 */
+const WEEKDAY_SLOTS = [
+  // gold 半池
+  '周一', '周二', '周三', '周四', '周五',
+  '周一上午', '周二下午', '周三中午', '周四傍晚', '周五晚上',
+  // neighbor 半池
+  '周六', '周日', '周一晚上', '周二清晨', '周三午后', '周四黄昏',
+  '周五清晨', '周六上午', '周日下午', '周一深夜',
+] as const;
+/** 借阅物件槽（tpl4 图书馆借书）。 */
+const BOOK_SLOTS = [
+  '时间简史', '果壳中的宇宙', '沉默的大多数', '围城', '人类简史',
+  '活着', '百年孤独', '乡土中国', '三体', '球状闪电',
+  '追风筝的人', '平凡的世界', '白夜行', '月亮与六便士', '局外人',
+  '老人与海', '挪威的森林', '解忧杂货店', '目送', '我们仨',
+] as const;
+/** 钟点槽（tpl6 面试）。 */
+const HOUR_SLOTS = [
+  9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+  6, 7, 8, 5, 19, 20, 21, 22, 23, 4,
+] as const;
+/** 会面形式槽（tpl6 面试）。 */
+const FORM_SLOTS = [
+  '视频面试', '电话沟通', '线下面谈', '语音通话', '现场交流', '书面初筛',
+  '视频初面', '电话复核', '线上面谈', '现场复试',
+  '邮件面试', '在线笔试', '现场签到', '视频复核', '电话初筛',
+  '线下面试', '语音初面', '书面复核', '线上复试', '现场初面',
+] as const;
+/** 宠物名池（tpl8 猫看病）：10 名按变体序唯一分配，跨家族不复用（近邻沿用同簇宠物名）。 */
+const PET_NAME_SLOTS = [
+  '糯米', '年糕', '豆豆', '煤球', '橘子', '布丁', '汤圆', '果冻', '花花', '咪咪',
+] as const;
+/** 团建地点槽（tpl9）。 */
+const PLACE_SLOTS = [
+  '莫干山', '千岛湖', '崇明岛', '乌镇', '西塘',
+  '太湖西山', '雁荡山', '楠溪江', '朱家尖', '龙井村',
+  '天目湖', '天目山', '泸沽湖', '鼓浪屿', '凤凰古城', '丽江古城',
+  '阳朔', '嵊泗列岛', '东极岛', '婺源篁岭',
+] as const;
+/** 教练姓氏槽（tpl10 学车）。 */
+const COACH_SLOTS = [
+  '王', '李', '赵', '钱', '孙', '周', '吴', '郑', '冯', '陈',
+  '褚', '卫', '蒋', '沈', '韩', '杨', '朱', '秦', '尤', '许',
+] as const;
+/** 房间槽（tpl12 装修）。 */
+const ROOM_SLOTS = [
+  '厨房', '卫生间', '阳台', '客厅', '卧室',
+  '书房', '餐厅', '玄关', '衣帽间', '储物间',
+  '儿童房', '地下室', '阁楼', '储藏室', '洗衣房', '杂物间',
+  '阳光房', '设备间', '客卫', '露台',
+] as const;
+/** 颜色槽（tpl12 装修）。 */
+const COLOR_SLOTS = [
+  '浅灰', '米白', '雾蓝', '暖黄', '浅木',
+  '奶咖', '豆绿', '藕粉', '炭黑', '杏色',
+  '银白', '赭石', '黛青', '绛红', '墨绿', '米黄',
+  '烟灰', '橘色', '紫灰', '棕红',
+] as const;
+/** 烘焙品类槽（tpl14）。 */
+const CAKE_SLOTS = [
+  '戚风', '芝士', '海绵', '布朗尼', '提拉米苏',
+  '慕斯', '磅蛋糕', '曲奇', '麦芬', '舒芙蕾',
+  '蛋挞', '泡芙', '千层', '马卡龙', '甜甜圈', '蛋黄酥',
+  '绿豆糕', '桂花糕', '凤梨酥', '老婆饼',
+] as const;
+
+/**
+ * 单侧槽位按变体序唯一分配（先例 personaOf :69-84：姓＝模板序、名＝变体序）：
+ * 池长须 ≥ VARIANTS_PER_TEMPLATE；取 variantIdx 位。全程确定性，不触 Math.random。
+ */
+function slotAt<T>(pool: readonly T[], variantIdx: number): T {
+  if (pool.length < VARIANTS_PER_TEMPLATE) {
+    throw new IntegrityError(
+      `骨架词池仅 ${pool.length} 词 < ${VARIANTS_PER_TEMPLATE}，无法按变体序唯一分配`,
+    );
+  }
+  return pool[variantIdx]!;
+}
+
+/**
+ * 金标/近邻双侧槽位成对分配（工位 4 返工）：池长须 ≥ VARIANTS_PER_TEMPLATE × 2，
+ * 金标取 variantIdx 位、近邻取 variantIdx+VARIANTS_PER_TEMPLATE 位（两半池字面不交）；
+ * 同模板 10 变体跨变体全量零复用，且族内金标/近邻取值不同（同族近邻可客观判别）。
+ */
+function slotPair<T>(pool: readonly T[], variantIdx: number): readonly [T, T] {
+  if (pool.length < VARIANTS_PER_TEMPLATE * 2) {
+    throw new IntegrityError(
+      `骨架词池仅 ${pool.length} 词 < ${VARIANTS_PER_TEMPLATE * 2}（金标/近邻各 ≥10）`,
+    );
+  }
+  return [pool[variantIdx]!, pool[variantIdx + VARIANTS_PER_TEMPLATE]!] as const;
+}
 
 // ── 场景模板（14 族；金标与同族近邻共享模板、关键事实不同——近邻可客观计量）──
 
@@ -102,6 +198,12 @@ interface EventContent {
   readonly narrative: readonly [string, string];
 }
 
+/** 双侧骨架词字面集合：gold＝金标侧槽位，neighbor＝近邻侧槽位；两侧各自逐变体唯一。 */
+interface SkeletonSlots {
+  readonly gold: readonly string[];
+  readonly neighbor: readonly string[];
+}
+
 interface TemplateContent {
   readonly highRiskLabels: readonly string[];
   /** S2 共享的 2 字内容词（出现在金标 keyPoints 中）。 */
@@ -110,6 +212,10 @@ interface TemplateContent {
   readonly s2Query: string;
   /** S3 同义改写：与金标词面无 ≥3 码点连续共享。 */
   readonly s3Query: string;
+  /** 本簇双侧骨架词字面集合（场景/物件/形式/时间槽位）——跨变体零复用＋族内可判别校验依据。 */
+  readonly skeleton: SkeletonSlots;
+  /** 宠物等具名实体名（非人物）；无则 null。 */
+  readonly petName: string | null;
   readonly gold: EventContent;
   readonly neighbor: EventContent;
 }
@@ -151,6 +257,8 @@ const TEMPLATES: readonly TemplateBuilder[] = [
       sharedWord: '荷花',
       s2Query: '荷花这道题，长满到底是第几天？',
       s3Query: '莲花盖住整个水池是第几日？',
+      skeleton: { gold: [], neighbor: [] },
+      petName: null,
       gold,
       neighbor,
     };
@@ -188,6 +296,8 @@ const TEMPLATES: readonly TemplateBuilder[] = [
       sharedWord: '押金',
       s2Query: '押金说好了哪一天退回来？',
       s3Query: '保证金讲定哪一日归还？',
+      skeleton: { gold: [], neighbor: [] },
+      petName: null,
       gold,
       neighbor,
     };
@@ -195,9 +305,8 @@ const TEMPLATES: readonly TemplateBuilder[] = [
   // 3. 报价单（承诺）
   ({ rng, name, variantIdx }) => {
     const amount = (rint(rng, 28, 56) / 10).toFixed(1);
-    const weekday = pick(rng, WEEKDAYS);
+    const [weekday, weekday2] = slotPair(WEEKDAY_SLOTS, variantIdx);
     const amount2 = (Number(amount) + 0.4).toFixed(1);
-    const weekday2 = weekday === '周五' ? '周三' : '周五';
     const gold: EventContent = {
       keyPoints: [`报价单最终定为${amount}万元`, `${weekday}前必须发给客户`, `${name}要求报价里去掉培训费`],
       summary: `报价单定为${amount}万元，${weekday}前发客户；${name}要求去掉培训费。`,
@@ -215,15 +324,15 @@ const TEMPLATES: readonly TemplateBuilder[] = [
       sharedWord: '报价',
       s2Query: '报价文件最终定了多少万？',
       s3Query: '价目文书末了敲定了几何？',
+      skeleton: { gold: [weekday], neighbor: [weekday2] },
+      petName: null,
       gold,
       neighbor,
     };
   },
   // 4. 图书馆借书（日期）
   ({ rng, name, variantIdx }) => {
-    const books = ['时间简史', '果壳中的宇宙', '沉默的大多数', '围城', '人类简史', '活着', '百年孤独', '乡土中国'] as const;
-    const book = pick(rng, books);
-    const book2 = pick(rng, books.filter((b) => b !== book));
+    const [book, book2] = slotPair(BOOK_SLOTS, variantIdx);
     const month = 10;   // 批 9-R3：借书独占 10 月（与退押金 11 月、团建 12 月互不重叠）
     const day = 11 + variantIdx;
     const day2 = Math.max(3, day - rint(rng, 2, 5));
@@ -244,6 +353,8 @@ const TEMPLATES: readonly TemplateBuilder[] = [
       sharedWord: '图书馆',
       s2Query: '图书馆那本书最迟几号还？',
       s3Query: '书屋借的那册最晚哪天归还？',
+      skeleton: { gold: [book], neighbor: [book2] },
+      petName: null,
       gold,
       neighbor,
     };
@@ -270,27 +381,27 @@ const TEMPLATES: readonly TemplateBuilder[] = [
       sharedWord: '跑步',
       s2Query: '跑步每次到底跑几公里？',
       s3Query: '慢跑一周安排几回、每回多长？',
+      skeleton: { gold: [], neighbor: [] },
+      petName: null,
       gold,
       neighbor,
     };
   },
   // 6. 面试安排（日期＋原话）
   ({ rng, name, variantIdx }) => {
-    const weekday = pick(rng, WEEKDAYS);
-    const hour = pick(rng, [10, 14, 15, 16]);
-    const form = pick(rng, ['视频', '电话'] as const);
-    const weekday2 = weekday === '周五' ? '周二' : '周五';
-    const hour2 = hour === 10 ? 15 : 10;
+    const [weekday, weekday2] = slotPair(WEEKDAY_SLOTS, variantIdx);
+    const [hour, hour2] = slotPair(HOUR_SLOTS, variantIdx);
+    const [form, form2] = slotPair(FORM_SLOTS, variantIdx);
     const gold: EventContent = {
-      keyPoints: [`面试约在${weekday}下午${hour}点`, `面试形式是${form}面试`, '面试官原话是"作品集看得最重"'],
+      keyPoints: [`面试约在${weekday}下午${hour}点`, `面试形式为${form}`, '面试官原话是"作品集看得最重"'],
       summary: `面试定在${weekday}下午${hour}点（${form}）；${name}转达面试官原话"作品集看得最重"。`,
       userQuestion: `面试是${weekday}下午${hour}点对吧？要准备什么？`,
       narrative: [`今天收到了面试通知。`, `${name}帮我打听了面试官的偏好。`],
     };
     const neighbor: EventContent = {
-      keyPoints: [`面试约在${weekday2}上午${hour2}点`, `面试形式是现场面试`, '面试官原话是"临场反应看得最重"'],
-      summary: `另一场面试在${weekday2}上午${hour2}点，现场进行。`,
-      userQuestion: `另一场是${weekday2}上午${hour2}点吧？`,
+      keyPoints: [`面试约在${weekday2}${hour2}点`, `面试形式为${form2}`, '面试官原话是"临场反应看得最重"'],
+      summary: `另一场面试在${weekday2}${hour2}点，${form2}进行。`,
+      userQuestion: `另一场是${weekday2}${hour2}点吧？`,
       narrative: [`还有一场面试也约了。`, `这场要跑一趟现场。`],
     };
     return {
@@ -298,6 +409,8 @@ const TEMPLATES: readonly TemplateBuilder[] = [
       sharedWord: '面试',
       s2Query: '面试排在星期几、几点钟？',
       s3Query: '面谈排在礼拜几、啥时辰？',
+      skeleton: { gold: [weekday, String(hour), form], neighbor: [weekday2, String(hour2), form2] },
+      petName: null,
       gold,
       neighbor,
     };
@@ -325,13 +438,17 @@ const TEMPLATES: readonly TemplateBuilder[] = [
       sharedWord: '快递',
       s2Query: '快递赔的钱几天能到账？',
       s3Query: '邮包摔坏补偿几块啥时入账？',
+      skeleton: { gold: [], neighbor: [] },
+      petName: null,
       gold,
       neighbor,
     };
   },
   // 8. 猫看病（强断言）
   ({ rng, name, variantIdx }) => {
-    const cat = pick(rng, ['糯米', '年糕', '豆豆', '煤球', '橘子', '布丁'] as const);
+    // 工位 4 修复：宠物名按变体序从 ≥10 名池唯一分配，跨家族（簇）不复用。
+    const cat = PET_NAME_SLOTS[variantIdx]!;
+    // 病症诊断属关键事实词（金标/近邻互补成对），豁免骨架词交集断言。
     const illness = pick(rng, ['猫藓', '耳螨'] as const);
     const freq = rint(rng, 2, 3);
     const illness2 = illness === '猫藓' ? '耳螨' : '猫藓';
@@ -352,14 +469,15 @@ const TEMPLATES: readonly TemplateBuilder[] = [
       sharedWord: '药浴',
       s2Query: '药浴一周到底给它洗几次？',
       s3Query: '洗毛澡每礼拜该洗几趟？',
+      skeleton: { gold: [], neighbor: [] },
+      petName: cat,
       gold,
       neighbor,
     };
   },
   // 9. 团建（日期）
   ({ rng, name, variantIdx }) => {
-    const place = pick(rng, ['莫干山', '千岛湖', '崇明岛', '乌镇', '西塘'] as const);
-    const place2 = place === '西塘' ? '乌镇' : '西塘';
+    const [place, place2] = slotPair(PLACE_SLOTS, variantIdx);
     const month = 12;
     const day = 1 + variantIdx;
     const cost = rint(rng, 6, 12) * 100;
@@ -380,17 +498,20 @@ const TEMPLATES: readonly TemplateBuilder[] = [
       sharedWord: '团建',
       s2Query: '团建这回人均预算多少元？',
       s3Query: '集体活动这趟每位花销几何？',
+      skeleton: { gold: [place], neighbor: [place2] },
+      petName: null,
       gold,
       neighbor,
     };
   },
   // 10. 学车（日期）
   ({ rng, name, variantIdx }) => {
+    // 驾考科目属关键事实词（金标/近邻互补成对），豁免骨架词交集断言。
     const subject = pick(rng, ['科目二', '科目三'] as const);
     const subject2 = subject === '科目二' ? '科目三' : '科目二';
     const month = 12;
     const day = 11 + variantIdx;
-    const coach = pick(rng, ['王', '李', '赵', '钱'] as const);
+    const [coach, coach2] = slotPair(COACH_SLOTS, variantIdx);
     const gold: EventContent = {
       keyPoints: [`${subject}考试约在${month}月${day}日`, `教练姓${coach}，让提前半小时到`, '考场在东郊'],
       summary: `${subject}约在${month}月${day}日考试；${coach}教练让提前半小时到，考场在东郊。`,
@@ -398,8 +519,8 @@ const TEMPLATES: readonly TemplateBuilder[] = [
       narrative: [`今天把${subject}约上了。`, `${name}陪我踩过点。`],
     };
     const neighbor: EventContent = {
-      keyPoints: [`${subject2}考试约在${month}月${Math.max(3, day - 6)}日`, `教练还是姓${coach}`, '考场在西郊'],
-      summary: `${subject2}约在${month}月${Math.max(3, day - 6)}日，考场在西郊。`,
+      keyPoints: [`${subject2}考试约在${month}月${Math.max(3, day - 6)}日`, `教练姓${coach2}`, '考场在西郊'],
+      summary: `${subject2}约在${month}月${Math.max(3, day - 6)}日，教练姓${coach2}，考场在西郊。`,
       userQuestion: `${subject2}是${month}月${Math.max(3, day - 6)}日考吧？`,
       narrative: [`${subject2}的时间也定了。`, `考场换了方向。`],
     };
@@ -408,6 +529,8 @@ const TEMPLATES: readonly TemplateBuilder[] = [
       sharedWord: '考试',
       s2Query: '考试约在了几月几号？',
       s3Query: '测验排在哪天举行？',
+      skeleton: { gold: [coach], neighbor: [coach2] },
+      petName: null,
       gold,
       neighbor,
     };
@@ -416,6 +539,7 @@ const TEMPLATES: readonly TemplateBuilder[] = [
   ({ rng, name, variantIdx }) => {
     const day = rint(rng, 5, 28);
     const amount = rint(rng, 10, 30) * 100;
+    // 投资标的指数属关键事实词（投哪只基金是事件核心事实），豁免骨架词交集断言。
     const index = pick(rng, ['沪深300', '中证500', '标普500'] as const);
     const index2 = index === '沪深300' ? '中证500' : '沪深300';
     const gold: EventContent = {
@@ -435,16 +559,17 @@ const TEMPLATES: readonly TemplateBuilder[] = [
       sharedWord: '定投',
       s2Query: '定投每月几号扣多少钱？',
       s3Query: '按期投基几号划多少钱？',
+      skeleton: { gold: [], neighbor: [] },
+      petName: null,
       gold,
       neighbor,
     };
   },
   // 12. 装修（无高危标签）
   ({ rng, name, variantIdx }) => {
-    const room = pick(rng, ['厨房', '卫生间', '阳台'] as const);
-    const color = pick(rng, ['浅灰', '米白', '雾蓝', '暖黄'] as const);
-    const color2 = color === '浅灰' ? '米白' : '浅灰';
-    const weekday = pick(rng, WEEKDAYS);
+    const [room, room2] = slotPair(ROOM_SLOTS, variantIdx);
+    const [color, color2] = slotPair(COLOR_SLOTS, variantIdx);
+    const weekday = slotAt(WEEKDAY_SLOTS, variantIdx);
     const gold: EventContent = {
       keyPoints: [`${room}瓷砖选了${color}色`, `瓷砖${weekday}送货入户`, `${name}说美缝剂颜色随瓷砖`],
       summary: `${room}瓷砖选定${color}色，${weekday}送货；${name}建议美缝剂随瓷砖色。`,
@@ -452,16 +577,18 @@ const TEMPLATES: readonly TemplateBuilder[] = [
       narrative: [`今天去建材市场把砖定了。`, `${name}陪我挑了一下午。`],
     };
     const neighbor: EventContent = {
-      keyPoints: [`卫生间墙砖选了${color2}色`, `墙砖下周送货入户`, '美缝剂选了同色系的'],
-      summary: `卫生间墙砖定了${color2}色，下周送货。`,
-      userQuestion: `卫生间墙砖是${color2}色吧？`,
-      narrative: [`卫生间的砖也定了。`, `颜色更素一点。`],
+      keyPoints: [`${room2}墙砖选了${color2}色`, '墙砖下周送货入户', '美缝剂选了同色系的'],
+      summary: `${room2}墙砖定了${color2}色，下周送货。`,
+      userQuestion: `${room2}墙砖是${color2}色吧？`,
+      narrative: [`${room2}的砖也定了。`, `颜色更素一点。`],
     };
     return {
       highRiskLabels: [],
       sharedWord: '瓷砖',
       s2Query: '瓷砖挑的是哪个色系？',
       s3Query: '墙地砖拣的啥色泽？',
+      skeleton: { gold: [room, color, weekday], neighbor: [room2, color2] },
+      petName: null,
       gold,
       neighbor,
     };
@@ -489,14 +616,15 @@ const TEMPLATES: readonly TemplateBuilder[] = [
       sharedWord: '翻译',
       s2Query: '翻译活千字酬劳给多少？',
       s3Query: '译稿千字符酬劳几何？',
+      skeleton: { gold: [], neighbor: [] },
+      petName: null,
       gold,
       neighbor,
     };
   },
   // 14. 烘焙（无高危标签）
   ({ rng, name, variantIdx }) => {
-    const cake = pick(rng, ['戚风', '芝士', '海绵'] as const);
-    const cake2 = cake === '戚风' ? '芝士' : '戚风';
+    const [cake, cake2] = slotPair(CAKE_SLOTS, variantIdx);
     const temp = rint(rng, 28, 34) * 5;
     const minutes = rint(rng, 8, 13) * 5;
     const gold: EventContent = {
@@ -516,6 +644,8 @@ const TEMPLATES: readonly TemplateBuilder[] = [
       sharedWord: '蛋糕',
       s2Query: '蛋糕烤几分钟、几度火？',
       s3Query: '糕点烘制多长久、温几档？',
+      skeleton: { gold: [cake], neighbor: [cake2] },
+      petName: null,
       gold,
       neighbor,
     };
@@ -555,6 +685,10 @@ export interface ClusterSeed {
   readonly sharedWord: string;
   readonly s2Query: string;
   readonly s3Query: string;
+  /** 本簇双侧骨架词字面集合（场景/物件/形式/时间槽位）。 */
+  readonly skeleton: SkeletonSlots;
+  /** 宠物等具名实体名（非人物）；无则 null。 */
+  readonly petName: string | null;
   readonly goldCardId: string;
   readonly neighborCardId: string;
   readonly cards: readonly CardSeed[];
@@ -636,6 +770,8 @@ function buildCluster(templateIdx: number, variantIdx: number, rng: Rng): Cluste
     sharedWord: content.sharedWord,
     s2Query: content.s2Query,
     s3Query: content.s3Query,
+    skeleton: content.skeleton,
+    petName: content.petName,
     goldCardId: goldCard.cardId,
     neighborCardId: neighborCard.cardId,
     cards: [goldCard, neighborCard],
