@@ -51,6 +51,13 @@ export const HOLDOUT_PER_LAYER = 8; // holdout 40
 export const UNANSWERABLE_PROBES = 20;
 export const NOISE_PROBES = 20;
 
+/**
+ * 骨架槽位池版本（工位 10 润色升版；工位 10b 题干自洽修复再升版）：池字面任一变更都须升版本号，
+ * 并入 manifest 登记四元组（seed／生成器 commit／池版本／立项书承诺哈希）。
+ * v3：tpl6 星期/钟点两槽合并为 TPL6_TIME_SLOTS 完整时间串池。
+ */
+export const POOL_VERSION = 'skeleton-pool-v3';
+
 /** 机械防自证阈值（旧裁定 Q6 沿用）。 */
 export const SEALED_S1_MAX_CHAR_SHARE = 0.25;
 export const SEALED_TRIGRAM_OVERLAP_MAX = 0.34;
@@ -101,7 +108,7 @@ const WEEKDAY_SLOTS = [
   '周一上午', '周二下午', '周三中午', '周四傍晚', '周五晚上',
   // neighbor 半池
   '周六', '周日', '周一晚上', '周二清晨', '周三午后', '周四黄昏',
-  '周五清晨', '周六上午', '周日下午', '周一深夜',
+  '周五清晨', '周六上午', '周日下午', '周二深夜',
 ] as const;
 /** 借阅物件槽（tpl4 图书馆借书）。 */
 const BOOK_SLOTS = [
@@ -110,17 +117,25 @@ const BOOK_SLOTS = [
   '追风筝的人', '平凡的世界', '白夜行', '月亮与六便士', '局外人',
   '老人与海', '挪威的森林', '解忧杂货店', '目送', '我们仨',
 ] as const;
-/** 钟点槽（tpl6 面试）。 */
-const HOUR_SLOTS = [
-  9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
-  6, 7, 8, 5, 19, 20, 21, 22, 23, 4,
+/**
+ * tpl6 面试专用完整时间串池（工位 10b 修复：星期与时段钟点合并为一条自含整串，
+ * 不再由 WEEKDAY＋HOUR 两个槽拼接，杜绝时段词并列/矛盾）。金标前 10＝白天常规场，
+ * 近邻后 10＝早/晚/周末非常规场；两半池字面与规范化时间均不交，跨 10 变体零字面复用。
+ */
+export const TPL6_TIME_SLOTS = [
+  // gold 半池（工作日白天常规场）
+  '周一上午9点', '周二上午10点', '周三上午11点', '周四中午12点', '周五下午1点',
+  '周一下午2点', '周二下午3点', '周三下午4点', '周四下午5点', '周五傍晚6点',
+  // neighbor 半池（早/晚/周末非常规场）
+  '周六清晨7点', '周日早上8点', '周一晚上7点', '周二晚上8点', '周三晚上9点',
+  '周四晚间10点', '周六上午9点', '周日上午10点', '周五清晨6点', '周六晚上10点',
 ] as const;
-/** 会面形式槽（tpl6 面试）。 */
+/** 会面形式槽（tpl6 面试；金标/近邻两半池字面不交）。 */
 const FORM_SLOTS = [
   '视频面试', '电话沟通', '线下面谈', '语音通话', '现场交流', '书面初筛',
   '视频初面', '电话复核', '线上面谈', '现场复试',
-  '邮件面试', '在线笔试', '现场签到', '视频复核', '电话初筛',
-  '线下面试', '语音初面', '书面复核', '线上复试', '现场初面',
+  '语音初面', '视频复核', '电话初面', '线下面试', '书面复核',
+  '线上复试', '现场初面', '邮件初筛', '语音沟通', '视频终审',
 ] as const;
 /** 宠物名池（tpl8 猫看病）：10 名按变体序唯一分配，跨家族不复用（近邻沿用同簇宠物名）。 */
 const PET_NAME_SLOTS = [
@@ -389,19 +404,19 @@ const TEMPLATES: readonly TemplateBuilder[] = [
   },
   // 6. 面试安排（日期＋原话）
   ({ rng, name, variantIdx }) => {
-    const [weekday, weekday2] = slotPair(WEEKDAY_SLOTS, variantIdx);
-    const [hour, hour2] = slotPair(HOUR_SLOTS, variantIdx);
+    // 工位 10b：星期＋时段钟点合并为完整时间串（TPL6_TIME_SLOTS），不再双槽拼接。
+    const [timeSlot, timeSlot2] = slotPair(TPL6_TIME_SLOTS, variantIdx);
     const [form, form2] = slotPair(FORM_SLOTS, variantIdx);
     const gold: EventContent = {
-      keyPoints: [`面试约在${weekday}下午${hour}点`, `面试形式为${form}`, '面试官原话是"作品集看得最重"'],
-      summary: `面试定在${weekday}下午${hour}点（${form}）；${name}转达面试官原话"作品集看得最重"。`,
-      userQuestion: `面试是${weekday}下午${hour}点对吧？要准备什么？`,
+      keyPoints: [`面试约在${timeSlot}`, `面试形式为${form}`, '面试官原话是"作品集看得最重"'],
+      summary: `面试定在${timeSlot}（${form}）；${name}转达面试官原话"作品集看得最重"。`,
+      userQuestion: `面试是${timeSlot}对吧？要准备什么？`,
       narrative: [`今天收到了面试通知。`, `${name}帮我打听了面试官的偏好。`],
     };
     const neighbor: EventContent = {
-      keyPoints: [`面试约在${weekday2}${hour2}点`, `面试形式为${form2}`, '面试官原话是"临场反应看得最重"'],
-      summary: `另一场面试在${weekday2}${hour2}点，${form2}进行。`,
-      userQuestion: `另一场是${weekday2}${hour2}点吧？`,
+      keyPoints: [`面试约在${timeSlot2}`, `面试形式为${form2}`, '面试官原话是"临场反应看得最重"'],
+      summary: `另一场面试在${timeSlot2}，${form2}进行。`,
+      userQuestion: `另一场是${timeSlot2}吧？`,
       narrative: [`还有一场面试也约了。`, `这场要跑一趟现场。`],
     };
     return {
@@ -409,7 +424,7 @@ const TEMPLATES: readonly TemplateBuilder[] = [
       sharedWord: '面试',
       s2Query: '面试排在星期几、几点钟？',
       s3Query: '面谈排在礼拜几、啥时辰？',
-      skeleton: { gold: [weekday, String(hour), form], neighbor: [weekday2, String(hour2), form2] },
+      skeleton: { gold: [timeSlot, form], neighbor: [timeSlot2, form2] },
       petName: null,
       gold,
       neighbor,
@@ -1299,6 +1314,7 @@ export function buildSealedWorld(seed: number = SEALED_WORLD_SEED): SealedWorldB
     seed,
     referenceNowMs: WORLD_REFERENCE_NOW_MS,
     generatedBy: 'scripts/build-sealed-world.ts@1',
+    poolVersion: POOL_VERSION,
     counts: {
       clusters: clusters.length,
       mainClusters: MAIN_CLUSTERS,
@@ -1420,7 +1436,7 @@ export async function main(argv: readonly string[]): Promise<void> {
   }
   writeFileAtomic(
     path.join(args.out, SYNTHETIC_ROOT_MARKER),
-    `${JSON.stringify({ schema: 'fasti-sealed-world/1', seed: args.seed, note: '封存卷合成世界，可安全删除或 --force-rebuild 重建' }, null, 2)}\n`,
+    `${JSON.stringify({ schema: 'fasti-sealed-world/1', seed: args.seed, poolVersion: POOL_VERSION, note: '封存卷合成世界，可安全删除或 --force-rebuild 重建' }, null, 2)}\n`,
   );
   process.stdout.write(
     `封存卷世界已生成：${build.clusters.length} 簇（主卷 ${MAIN_CLUSTERS}／holdout ${HOLDOUT_CLUSTERS}）、` +
