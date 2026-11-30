@@ -138,6 +138,9 @@ test('端口假实现冒烟：两跳只接受 id 与 Pointer，返回七键回�
     async summaryByAnchor(anchorId: string): Promise<ExperienceSummaryView | null> {
       return anchorId === summary.id ? summary : null;
     },
+    async eventPointers(): Promise<null> {
+      return null;
+    },
     async resolveRawText(_pointer: Pointer): Promise<RawTurnLookupView> {
       return envelope;
     },
@@ -176,6 +179,9 @@ function makeSpyFacade(turns: Array<{ channel: string; shard: string; seq: numbe
   const facade: SourceLookupFacade = {
     async readExperienceById() {
       return projectExperienceSummary(makeExperience());
+    },
+    async readEventPointers() {
+      return null;
     },
     async resolvePointer(pointer: Pointer) {
       calls.push(pointer);
@@ -234,6 +240,9 @@ test('S9 摘要通道闸：异通道摘要按未找到返 null（不抛、不暴
     async readExperienceById() {
       return projectExperienceSummary(makeExperience({ scene: { channel: 'other-channel', ref: 'session-x' } }));
     },
+    async readEventPointers() {
+      return null;
+    },
     async resolvePointer() {
       return { turns: [] };
     },
@@ -253,6 +262,9 @@ test('S9 摘要通道闸：异通道摘要按未找到返 null（不抛、不暴
 
   const missingFacade: SourceLookupFacade = {
     async readExperienceById() {
+      return null;
+    },
+    async readEventPointers() {
       return null;
     },
     async resolvePointer() {
@@ -353,6 +365,9 @@ test('S5e 正向续取：charOffset 语义为"本次解析首行内偏移"，区
   const facade: SourceLookupFacade = {
     async readExperienceById() {
       return projectExperienceSummary(makeExperience());
+    },
+    async readEventPointers() {
+      return null;
     },
     async resolvePointer(pointer: Pointer) {
       calls.push(pointer);

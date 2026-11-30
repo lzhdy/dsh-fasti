@@ -3,7 +3,7 @@
  *
  * 薄壳不含任何记忆业务逻辑，只做宿主特定的形状映射与状态持有：
  *  1. 用 defineTool 把宿主无关的四方法 MemoryTools 包成 DSH 工具定义，并追加通道二回查两件套
- *     与批 7 提名确认工具（共七个工具；字符串输出 + text 渲染，规避复杂对象 schema，模型侧只看 JSON 文本信封）；
+ *     与批 7 提名确认工具（共八个工具；字符串输出 + text 渲染，规避复杂对象 schema，模型侧只看 JSON 文本信封）；
  *  2. 会话级私有 serialMap：模型只传回序号，序号表不落库、不跨会话，每次新检索整体替换，
  *     失效即 fail-closed（serial-stale）要求重新检索，绝不猜测序号；
  *  3. 内核错误经 classifyHostMemoryError 翻译成稳定安全码，不回传堆栈/内部路径；
@@ -28,8 +28,9 @@ import {
   isExperienceSummaryView,
   type SourceLookupPort,
 } from '../../assembly/source-lookup.ts';
+import { composeMemoryOverview } from '../../assembly/overview.ts';
 
-/** 七个模型可见记忆工具的注册名（snake_case，统一前缀避免与宿主/其它插件撞名）。 */
+/** 八个模型可见记忆工具的注册名（snake_case，统一前缀避免与宿主/其它插件撞名）。 */
 export const MEMORY_TOOL_NAMES = {
   gatedSearch: 'fasti_memory_search',
   cardsByAnchor: 'fasti_memory_cards_by_anchor',
@@ -38,6 +39,7 @@ export const MEMORY_TOOL_NAMES = {
   confirmNominee: 'fasti_memory_confirm_nominee',
   experienceSummary: 'fasti_memory_experience_summary',
   rawText: 'fasti_memory_raw_text',
+  overview: 'fasti_memory_overview',
 } as const;
 
 /** 薄壳所需的最小工具注册面（ctx.tools 的结构化子集，便于离线假实现测试）。 */
@@ -49,7 +51,7 @@ export interface DshToolRegistry {
 export type MemoryProjectionPort = AssembledMemoryRuntime['memoryProjection'];
 
 export interface DshMemoryBridge {
-  /** 七个 defineTool 产物（通道一四件套 + 通道二两件套 + 提名确认），供 ctx.tools.register 逐个注册。 */
+  /** 八个 defineTool 产物（通道一四件套 + 通道二两件套 + 提名确认），供 ctx.tools.register 逐个注册。 */
   readonly definitions: readonly ToolDefinition[];
   /** 记忆投影第七法端口（DI 绑定，供门面装配后置挂接）；窄柄不可用时为 null。 */
   readonly memoryProjection: MemoryProjectionPort;
@@ -198,7 +200,7 @@ export interface MemoryBridgeContext {
 }
 
 /**
- * 用**已打开的装配运行面**构造七个 DSH 工具定义（纯翻译层）。
+ * 用**已打开的装配运行面**构造八个 DSH 工具定义（纯翻译层）。
  *
  * 拆出本函数的目的：桥的职责是协议翻译与生命周期管理，测试应替身装配面而非重造索引库；
  * 生产路径 openDshMemoryBridge 只负责打开 runtime 再委托本函数（公开签名不变）。
@@ -562,6 +564,48 @@ export function assembleDshMemoryTools(
     },
   });
 
+  // ── 甲′ 一次给齐：检索门 → 卡链头 → 第②跳速览 → 定位段，一次响应拼齐；第③跳原文不默认返回 ──
+
+  const overview = defineTool({
+    name: MEMORY_TOOL_NAMES.overview,
+    description:
+      'One-shot memory overview: run the correctness gate once, then return each hit card together with its '
+      + 'experience summary (second-hop projection) and a pointer locator for the original text. The original '
+      + 'raw text is NOT included; drill explicitly with the raw-text tool when you need verbatim wording. '
+      + 'Missing anchors return a null summary, never a fabricated one.',
+    parameters: {
+      text: { type: 'string', required: true, description: 'Search keyword or phrase.' },
+      variants: {
+        type: 'array',
+        description: 'Optional: up to 5 alternative phrasings of the same question, searched in one episode.',
+        items: { type: 'string' },
+      },
+      limit: { type: 'number', description: 'Optional maximum number of result cards.' },
+    },
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => [{ type: 'text', text: value }],
+    },
+    async execute(args) {
+      try {
+        const rawVariants = args.variants;
+        if (rawVariants !== undefined && (!Array.isArray(rawVariants) || rawVariants.some((v) => typeof v !== 'string'))) {
+          return envelopeFail('schema', 'variants must be an array of strings.');
+        }
+        const envelope = await runtime.tools.gatedSearch({
+          text: String(args.text),
+          ...(rawVariants === undefined ? {} : { variants: rawVariants as string[] }),
+          ...(typeof args.limit === 'number' ? { limit: args.limit } : {}),
+        });
+        const overview = await composeMemoryOverview(envelope, context.sourceLookup ?? null);
+        return envelopeOk(overview);
+      } catch (error) {
+        const kind = classifyHostMemoryError(error);
+        return envelopeFail(kind.code, kind.message);
+      }
+    },
+  });
+
   return {
     definitions: [
       gatedSearch,
@@ -571,6 +615,7 @@ export function assembleDshMemoryTools(
       confirmNominee,
       experienceSummary,
       rawText,
+      overview,
     ],
     memoryProjection: runtime.memoryProjection,
     dispose: runtime.dispose,
@@ -578,7 +623,7 @@ export function assembleDshMemoryTools(
 }
 
 /**
- * 打开底层宿主无关运行面并构造七个 DSH 工具定义（通道一四件套＋通道二两件套＋批次 7 确认工具）。
+ * 打开底层宿主无关运行面并构造八个 DSH 工具定义（通道一四件套＋通道二两件套＋批次 7 确认工具）。
  * 不直接触碰 cordis Context；注册动作见 registerMemoryToolDefinitions，由 plugin 接线。
  */
 export function openDshMemoryBridge(input: OpenDshMemoryBridgeInput): DshMemoryBridge {
@@ -602,7 +647,7 @@ export function openDshMemoryBridge(input: OpenDshMemoryBridgeInput): DshMemoryB
 }
 
 /**
- * 把七个工具定义注册到 DSH tools 服务，聚合返回的注销函数为单个 disposer。
+ * 把八个工具定义注册到 DSH tools 服务，聚合返回的注销函数为单个 disposer。
  * 幂等：重复调用返回的 disposer 不会重复注销。
  */
 export function registerMemoryToolDefinitions(
@@ -655,7 +700,7 @@ const noopWiringDispose: MemoryWiring['dispose'] = async () => undefined;
  * 安全阶梯：
  *  - mode='off'（默认）：不打开桥接、不注册任何工具，未显式开启时线上行为零变化；
  *  - registry=null（宿主无 tools 服务）：安全跳过并留日志，门控工具不接线；
- *  - 'shadow'/'on'：打开桥接并注册七工具；shadow 对外恒定 observing 空信封（仅旁路影子观测），
+ *  - 'shadow'/'on'：打开桥接并注册八工具；shadow 对外恒定 observing 空信封（仅旁路影子观测），
  *    on 态门控召回才真正生效。
  */
 export function wireMemoryTools(input: WireMemoryToolsInput): MemoryWiring {

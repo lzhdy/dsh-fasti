@@ -21,9 +21,10 @@ import type {
   RawTurnView,
 } from '../contract/experience.ts';
 import type { ResolvedPointer } from '../contract/primitives.ts';
+import type { EventPointersView } from '../contract/event.ts';
 import type { CountScope } from '../memory/types.ts';
 
-export type { CountScope, ExperienceSummaryView, Pointer, RawTurnView };
+export type { CountScope, ExperienceSummaryView, Pointer, RawTurnView, EventPointersView };
 
 /**
  * #115 通道二回查两道独立防爆闸（只约束只读响应体积，不做任何静默截断之外的写动作）：
@@ -141,6 +142,8 @@ function projectRawTurn(turn: ResolvedPointer['turns'][number]): RawTurnView {
  */
 export interface SourceLookupPort {
   summaryByAnchor(anchorId: string): Promise<ExperienceSummaryView | null>;
+  /** 工位 8 A 路线：按事件 id 取二级条目指针定位元数据（只读定位，不取正文）。 */
+  eventPointers(eventId: string): Promise<EventPointersView | null>;
   resolveRawText(pointer: LookupPointer): Promise<RawTurnLookupView>;
   resolveRawText(pointer: Pointer): Promise<RawTurnLookupView>;
 }
@@ -151,6 +154,7 @@ export interface SourceLookupPort {
  */
 export interface SourceLookupFacade {
   readExperienceById(id: string): Promise<ExperienceSummaryView | null>;
+  readEventPointers(eventId: string): Promise<EventPointersView | null>;
   resolvePointer(pointer: Pointer): Promise<ResolvedPointer>;
 }
 
@@ -231,6 +235,10 @@ export function createSourceLookupPort(
         return null;
       }
       return summary;
+    },
+    async eventPointers(eventId: string): Promise<EventPointersView | null> {
+      // 只读定位元数据：门面窄投影已剥正文；事件不存在/异通道外观统一为 null。
+      return facade.readEventPointers(eventId);
     },
     async resolveRawText(pointer: LookupPointer): Promise<RawTurnLookupView> {
       // 1) 游标形状前置闸：负数/非整数在任何门面 IO 之前拒绝（零取回）。

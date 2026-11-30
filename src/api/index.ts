@@ -26,7 +26,7 @@ import { isoToMs, nowIso } from '../core/time.ts';
 import { parseChannelDescriptor } from '../contract/channel.ts';
 import type { ChannelDescriptor } from '../contract/channel.ts';
 import { parseEvent, EVENT_STATUSES } from '../contract/event.ts';
-import type { EventDerivedMarks, EventRecord, EventView, EventStatus } from '../contract/event.ts';
+import type { EventDerivedMarks, EventPointersView, EventRecord, EventView, EventStatus } from '../contract/event.ts';
 import type { RawTurn } from '../contract/raw-turn.ts';
 import type {
   CloseAndReopenEventInput,
@@ -1364,6 +1364,33 @@ export class Fasti implements FastiPrimitives, EventPrimitives {
   async readExperienceById(id: string): Promise<ExperienceSummaryView | null> {
     if (!this.experienceLog.has(id)) return null;
     return projectExperienceSummary(this.experienceLog.get(id));
+  }
+
+  /**
+   * 按事件 id 只读取指针定位元数据窄投影（工位 8 A 路线，通道二概览定位段的门面支撑）。
+   *
+   * 纯读方法：复用 t5EventLog 当前态，不触任何写原语；只投影事件 id／版本／指针组
+   * 的 id/channel/shard/seq，不回事件摘要、key_points、gist、observation 等正文字段。
+   * 事件不存在（NotFoundError）返回 null，不抛、不造空对象；重复读取逐字一致。
+   */
+  async readEventPointers(eventId: string): Promise<EventPointersView | null> {
+    let record: EventRecord;
+    try {
+      record = await this.getEvent(eventId);
+    } catch (error) {
+      if (error instanceof NotFoundError) return null;
+      throw error;
+    }
+    return {
+      eventId: record.id,
+      version: record.version,
+      pointers: record.pointers.map((pointer) => ({
+        id: pointer.id,
+        ...(pointer.channel === undefined ? {} : { channel: pointer.channel }),
+        ...(pointer.shard === undefined ? {} : { shard: pointer.shard }),
+        ...(pointer.seq === undefined ? {} : { seq: pointer.seq }),
+      })),
+    };
   }
 
   /**

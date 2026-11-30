@@ -25,9 +25,12 @@ import type { MemorySearchEnvelope } from '../../../src/assembly/index.ts';
 import { createMemoryTools } from '../../../src/assembly/memory-tools.ts';
 import type { MemoryTools } from '../../../src/assembly/memory-tools.ts';
 import type { AssembledMemoryRuntime } from '../../../src/assembly/host-tool-runtime.ts';
+import type { SourceLookupPort, ExperienceSummaryView } from '../../../src/assembly/source-lookup.ts';
 import type { RuntimeMemoryHandle } from '../../../src/memory/runtime.ts';
 import type { TwoStageOutcome, AcceptedCard, NomineeCard } from '../../../src/memory/search.ts';
 import type { MemoryCard } from '../../../src/memory/types.ts';
+import { projectExperienceSummary } from '../../../src/projection/types.ts';
+import { makeExperience } from '../../helpers.ts';
 import { UnavailableError } from '../../../src/core/errors.ts';
 
 const AT = Date.parse('2026-06-15T08:00:00.000Z');
@@ -95,12 +98,15 @@ function stubTools(overrides: Partial<MemoryTools>): MemoryTools {
   };
 }
 
-function fakeRuntime(tools: Partial<MemoryTools>): AssembledMemoryRuntime {
+function fakeRuntime(
+  tools: Partial<MemoryTools>,
+  lookup: SourceLookupPort | null = null,
+): AssembledMemoryRuntime {
   return {
     tools: stubTools(tools),
     indexReady: true,
     observation: null,
-    sourceLookup: null,
+    sourceLookup: lookup,
     memoryProjection: null,
     observeShadow: async () => undefined,
     dispose: async () => undefined,
@@ -110,13 +116,19 @@ function fakeRuntime(tools: Partial<MemoryTools>): AssembledMemoryRuntime {
 interface Call { readonly name: string; readonly args: Record<string, unknown> }
 
 /** 构造桥并按名取工具（直接调 execute，跳过宿主注册表）。 */
-function bridgeWith(tools: Partial<MemoryTools>): {
+function bridgeWith(
+  tools: Partial<MemoryTools>,
+  lookup?: SourceLookupPort,
+): {
   call: (name: string, args: Record<string, unknown>) => Promise<Record<string, unknown>>;
   calls: Call[];
   definitions: ReturnType<typeof assembleDshMemoryTools>['definitions'];
 } {
   const calls: Call[] = [];
-  const definitions = assembleDshMemoryTools(fakeRuntime(tools), { channel: CHANNEL, now: () => AT }).definitions;
+  const definitions = assembleDshMemoryTools(fakeRuntime(tools, lookup ?? null), {
+    channel: CHANNEL, now: () => AT,
+    ...(lookup === undefined ? {} : { sourceLookup: lookup }),
+  }).definitions;
   const call = async (name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> => {
     const definition = definitions.find((d) => d.name === name);
     assert.ok(definition !== undefined, `未注册工具 ${name}`);
@@ -325,4 +337,84 @@ test('L6 shadow：v2 空信封透传（verdict+空 payload；批 8 兼容层拆�
   assert.ok(searchDef !== undefined);
   assert.doesNotMatch(searchDef.description, /shadow/i, '话术不暴露 shadow 档位');
   assert.doesNotMatch(searchDef.description, /gate mode/i, '话术不暴露门档位取值');
+});
+
+// ── 甲′ 一次给齐：overview 薄壳（检索门＋第②跳封装进一次调用，第③跳不触发）──────
+
+function overviewPort(summaryById: Record<string, ExperienceSummaryView | null>): {
+  port: SourceLookupPort;
+  rawCalls: { count: number };
+} {
+  const rawCalls = { count: 0 };
+  const port: SourceLookupPort = {
+    async summaryByAnchor(anchorId: string): Promise<ExperienceSummaryView | null> {
+      return summaryById[anchorId] ?? null;
+    },
+    async eventPointers(): Promise<null> {
+      return null;
+    },
+    async resolveRawText(): Promise<never> {
+      rawCalls.count += 1;
+      throw new Error('overview 路径不得触发第③跳 resolveRawText');
+    },
+  };
+  return { port, rawCalls };
+}
+
+test('甲′-1 overview 一次调用拼齐三段：卡链头＋速览＋定位；第③跳零调用；响应零正文', async () => {
+  const summary = projectExperienceSummary(makeExperience({ observation: { cue: '退押金线索' } }));
+  const { port, rawCalls } = overviewPort({ exp1: summary });
+  const gateCalls: unknown[] = [];
+  const bridge = bridgeWith({
+    gatedSearch: async (input) => {
+      gateCalls.push(input);
+      return mixedEnvelope();
+    },
+  }, port);
+
+  const result = await bridge.call(MEMORY_TOOL_NAMES.overview, { text: '退押金', limit: 3 });
+  assert.equal(result['ok'], true);
+  const data = result['data'] as Record<string, unknown>;
+  assert.equal(gateCalls.length, 1, '外壳内部只过一次检索门');
+  assert.equal(rawCalls.count, 0, '默认响应不触发第③跳原文回查');
+
+  const cards = data['cards'] as Array<Record<string, unknown>>;
+  assert.equal(cards.length, 1, '提名卡不进 overview 卡段');
+  const card = cards[0];
+  assert.ok(card !== undefined);
+  assert.equal(card['eventId'], 'ev-mc_hit_1');
+  assert.equal(card['eventVersion'], 1);
+  assert.deepEqual(card['anchorIds'], ['exp1']);
+
+  const anchorSegments = card['anchorSegments'] as Array<Record<string, unknown>>;
+  assert.equal(anchorSegments.length, 1);
+  const anchor = anchorSegments[0];
+  assert.ok(anchor !== undefined);
+  assert.equal((anchor['summary'] as Record<string, unknown>)['id'], summary.id);
+  const locator = anchor['locator'] as Record<string, unknown>;
+  assert.equal(locator['id'], 'exp1');
+  assert.equal(locator['channel'], CHANNEL);
+  assert.equal(locator['shard'], undefined);
+  assert.equal(locator['seq'], undefined);
+
+  const json = JSON.stringify(result);
+  for (const leaked of ['rawText', 'raw_text', 'turns', 'observation']) {
+    assert.ok(!json.includes(leaked), `overview 响应不得泄漏 ${leaked}`);
+  }
+});
+
+test('甲′-2 下钻端口缺席：速览段 null，定位段按盖章通道给出，不编造', async () => {
+  const bridge = bridgeWith({ gatedSearch: async () => mixedEnvelope() });
+  const result = await bridge.call(MEMORY_TOOL_NAMES.overview, { text: '退押金' });
+  const card = (result['data'] as Record<string, unknown>)['cards'] as Array<Record<string, unknown>>;
+  const anchor = card[0]?.['anchorSegments'] as Array<Record<string, unknown>>;
+  assert.equal(anchor[0]?.['summary'], null);
+  assert.equal((anchor[0]?.['locator'] as Record<string, unknown>)['channel'], CHANNEL);
+});
+
+test('甲′-3 overview 工具已注册进桥定义面，描述标注默认不回原文', () => {
+  const bridge = bridgeWith({});
+  const def = bridge.definitions.find((d) => d.name === MEMORY_TOOL_NAMES.overview);
+  assert.ok(def !== undefined, 'overview 工具已注册');
+  assert.match(def.description, /raw text|原文/i, '话术标明默认不回原文');
 });

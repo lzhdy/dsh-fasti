@@ -2,7 +2,7 @@
  * node 身体的记忆工具宿主（对话第二刀：拿掉 dsh 后，FasTI node 身体自己的内存工具注册表）。
  *
  * 地位对应 dsh 的 memory-tool-bridge.ts，但**不 import 任何 @deepseek-ai/* 包**：
- *  - 七工具的门控、DTO 白名单、落空台账、采用计数全部复用宿主中立装配厂
+ *  - 八工具的门控、DTO 白名单、落空台账、采用计数全部复用宿主中立装配厂
  *    `openAssembledMemoryTools`（与 dsh 同一份内核，规则不复制）；
  *  - 本文件只做 OpenAI function 形状翻译、请求级会话状态（私有序号表/采用去重集）
  *    与稳定字符串信封，输出可直接喂给 headless openai-agent 客户端。
@@ -30,8 +30,9 @@ import {
   isExperienceSummaryView,
   type SourceLookupPort,
 } from '../../assembly/source-lookup.ts';
+import { composeMemoryOverview } from '../../assembly/overview.ts';
 
-/** 七个模型可见工具名：与 dsh 桥逐字一致（snake_case 统一前缀），node 侧本地持有不横向引兄弟。 */
+/** 八个模型可见工具名：与 dsh 桥逐字一致（snake_case 统一前缀），node 侧本地持有不横向引兄弟。 */
 const TOOL_NAMES = {
   gatedSearch: 'fasti_memory_search',
   cardsByAnchor: 'fasti_memory_cards_by_anchor',
@@ -40,6 +41,7 @@ const TOOL_NAMES = {
   confirmNominee: 'fasti_memory_confirm_nominee',
   experienceSummary: 'fasti_memory_experience_summary',
   rawText: 'fasti_memory_raw_text',
+  overview: 'fasti_memory_overview',
 } as const;
 
 /** OpenAI function 工具描述符（headless agent 客户端结构兼容，此处本地定义不跨适配器引用）。 */
@@ -64,7 +66,7 @@ export interface NodeMemoryToolSession {
 export interface NodeMemoryRuntime {
   /** 窄柄是否成功打开（false 时门工具经内核 fail-closed 回 unavailable 信封）。 */
   readonly indexReady: boolean;
-  /** 七个 OpenAI function 描述符（进程内共享，不含会话状态）。 */
+  /** 八个 OpenAI function 描述符（进程内共享，不含会话状态）。 */
   readonly tools: readonly NodeMemoryTool[];
   /** 第七法投影端口；窄柄不可用时为 null，供组合根 bindMemoryProjection。 */
   readonly memoryProjection: AssembledMemoryRuntime['memoryProjection'];
@@ -181,7 +183,7 @@ export function presentNodeEnvelope(
   };
 }
 
-/** 七工具 JSON Schema：根 object、显式 additionalProperties:false、全部无 channel 键。 */
+/** 八工具 JSON Schema：根 object、显式 additionalProperties:false、全部无 channel 键。 */
 function buildToolDescriptors(): readonly NodeMemoryTool[] {
   const objectRoot = (
     properties: Record<string, unknown>,
@@ -286,6 +288,24 @@ function buildToolDescriptors(): readonly NodeMemoryTool[] {
           charOffset: { type: 'integer', minimum: 0, description: '可选行内偏移，仅 midRow 续取时传入。' },
         },
         ['id', 'seq'],
+      ),
+    },
+    {
+      name: TOOL_NAMES.overview,
+      description:
+        '一次给齐：过一次检索门，把命中卡、经历摘要（第②跳投影）与原文定位指针在同一响应里拼好。'
+        + '默认不返回原文正文；需逐字原话时再用 rawText 工具显式下钻。锚点查无时摘要置 null，不编造。',
+      parameters: objectRoot(
+        {
+          text: { type: 'string', description: '检索关键词或短语。' },
+          variants: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '可选：同一问题的至多 5 种改写说法。',
+          },
+          limit: { type: 'integer', description: '可选：结果卡条数上限。' },
+        },
+        ['text'],
       ),
     },
   ];
@@ -543,8 +563,28 @@ export function createNodeToolSession(
         return envelopeOk(adoptionNote === undefined ? view : { ...view, adoption: adoptionNote });
       }
 
+      case TOOL_NAMES.overview: {
+        if (typeof record['text'] !== 'string' || record['text'].length === 0) {
+          return schemaFail('text 必须是非空字符串。');
+        }
+        if (record['limit'] !== undefined && typeof record['limit'] !== 'number') {
+          return schemaFail('limit 存在时必须是数字。');
+        }
+        const rawVariants = record['variants'];
+        if (rawVariants !== undefined && (!Array.isArray(rawVariants) || rawVariants.some((v) => typeof v !== 'string'))) {
+          return schemaFail('variants 存在时必须是字符串数组。');
+        }
+        const envelope = await runtime.tools.gatedSearch({
+          text: record['text'],
+          ...(rawVariants === undefined ? {} : { variants: rawVariants as string[] }),
+          ...(record['limit'] === undefined ? {} : { limit: record['limit'] as number }),
+        });
+        const overview = await composeMemoryOverview(envelope, runtime.sourceLookup);
+        return envelopeOk(overview);
+      }
+
       default:
-        return schemaFail(`未知工具名 ${call.name}，只能调用本次声明的七个记忆工具。`);
+        return schemaFail(`未知工具名 ${call.name}，只能调用本次声明的八个记忆工具。`);
     }
   };
 

@@ -21,8 +21,11 @@ import { toEnvelope } from '../../../src/assembly/index.ts';
 import type { MemorySearchEnvelope } from '../../../src/assembly/index.ts';
 import type { MemoryTools } from '../../../src/assembly/memory-tools.ts';
 import type { AssembledMemoryRuntime } from '../../../src/assembly/host-tool-runtime.ts';
+import type { SourceLookupPort, ExperienceSummaryView } from '../../../src/assembly/source-lookup.ts';
 import type { TwoStageOutcome, AcceptedCard, NomineeCard } from '../../../src/memory/search.ts';
 import type { MemoryCard } from '../../../src/memory/types.ts';
+import { projectExperienceSummary } from '../../../src/projection/types.ts';
+import { makeExperience } from '../../helpers.ts';
 
 const AT = Date.parse('2026-06-15T08:00:00.000Z');
 const CHANNEL = 'webdemo';
@@ -87,22 +90,25 @@ function stubTools(overrides: Partial<MemoryTools>): MemoryTools {
   };
 }
 
-function fakeRuntime(tools: Partial<MemoryTools>): AssembledMemoryRuntime {
+function fakeRuntime(tools: Partial<MemoryTools>, lookup: SourceLookupPort | null = null): AssembledMemoryRuntime {
   return {
     tools: stubTools(tools),
     indexReady: true,
     observation: null,
-    sourceLookup: null,
+    sourceLookup: lookup,
     memoryProjection: null,
     observeShadow: async () => undefined,
     dispose: async () => undefined,
   };
 }
 
-function sessionWith(tools: Partial<MemoryTools>): {
+function sessionWith(
+  tools: Partial<MemoryTools>,
+  lookup?: SourceLookupPort,
+): {
   call: (name: string, args: Record<string, unknown>) => Promise<Record<string, unknown>>;
 } {
-  const session = createNodeToolSession(fakeRuntime(tools), { channel: CHANNEL, now: () => AT });
+  const session = createNodeToolSession(fakeRuntime(tools, lookup ?? null), { channel: CHANNEL, now: () => AT });
   return {
     async call(name, args) {
       const raw = await session.execute({ id: 'call-1', name, argumentsText: JSON.stringify(args) });
@@ -175,10 +181,10 @@ test('L8 node confirmNominee：serial→cardId 一笔写入；伪造序号/无�
   assert.equal((stale['error'] as Record<string, unknown>)['code'], 'serial-stale');
   assert.equal(confirmed.length, 1, '失败不写入');
 
-  // 工具面声明七个（六工具原文案同步为七）。
+  // 工具面声明八个（七工具原文案同步为八）。
   const session2 = sessionWith({});
   const unknown = await session2.call('fasti_memory_nope', {});
-  assert.match(String((unknown['error'] as Record<string, unknown>)['message']), /七个/);
+  assert.match(String((unknown['error'] as Record<string, unknown>)['message']), /八个/);
 });
 
 // ── L9 qq 薄壳 ────────────────────────────────────────────────────────────
@@ -195,4 +201,71 @@ test('L9 qq 薄壳：目录与两文件在位；零 import；“待 #252”标�
     assert.doesNotMatch(source, /\bimport\s*\(/, `${name} 不得动态 import`);
     assert.match(source, /#252/, `${name} 须带“待 #252 立项”标注`);
   }
+});
+
+// ── 甲′ 一次给齐：node 同构镜像 ─────────────────────────────────────────────
+
+function nodeOverviewPort(summaryById: Record<string, ExperienceSummaryView | null>): {
+  port: SourceLookupPort;
+  rawCalls: { count: number };
+} {
+  const rawCalls = { count: 0 };
+  const port: SourceLookupPort = {
+    async summaryByAnchor(anchorId: string): Promise<ExperienceSummaryView | null> {
+      return summaryById[anchorId] ?? null;
+    },
+    async eventPointers(): Promise<null> {
+      return null;
+    },
+    async resolveRawText(): Promise<never> {
+      rawCalls.count += 1;
+      throw new Error('overview 路径不得触发第③跳 resolveRawText');
+    },
+  };
+  return { port, rawCalls };
+}
+
+test('甲′-node-1 overview 一次调用拼齐三段：卡链头＋速览＋定位；第③跳零调用；零正文', async () => {
+  const summary = projectExperienceSummary(makeExperience({ observation: { cue: '退押金线索' } }));
+  const { port, rawCalls } = nodeOverviewPort({ exp1: summary });
+  const gateCalls: unknown[] = [];
+  const session = sessionWith({
+    gatedSearch: async (input) => {
+      gateCalls.push(input);
+      return mixedEnvelope();
+    },
+  }, port);
+
+  const result = await session.call('fasti_memory_overview', { text: '退押金', limit: 3 });
+  assert.equal(result['ok'], true);
+  assert.equal(gateCalls.length, 1);
+  assert.equal(rawCalls.count, 0);
+
+  const data = result['data'] as Record<string, unknown>;
+  const cards = data['cards'] as Array<Record<string, unknown>>;
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0]?.['eventId'], 'ev-mc_hit_1');
+  assert.equal(cards[0]?.['eventVersion'], 1);
+  assert.deepEqual(cards[0]?.['anchorIds'], ['exp1']);
+  const anchor = cards[0]?.['anchorSegments'] as Array<Record<string, unknown>>;
+  assert.equal((anchor[0]?.['summary'] as Record<string, unknown>)['id'], summary.id);
+  assert.equal((anchor[0]?.['locator'] as Record<string, unknown>)['id'], 'exp1');
+  assert.equal((anchor[0]?.['locator'] as Record<string, unknown>)['channel'], CHANNEL);
+
+  const json = JSON.stringify(result);
+  for (const leaked of ['rawText', 'raw_text', 'turns', 'observation']) {
+    assert.ok(!json.includes(leaked), `overview 响应不得泄漏 ${leaked}`);
+  }
+});
+
+test('甲′-node-2 下钻端口缺席：速览 null，定位段按盖章通道给出，不编造 shard/seq', async () => {
+  const session = sessionWith({ gatedSearch: async () => mixedEnvelope() });
+  const result = await session.call('fasti_memory_overview', { text: '退押金' });
+  const cards = (result['data'] as Record<string, unknown>)['cards'] as Array<Record<string, unknown>>;
+  const anchor = cards[0]?.['anchorSegments'] as Array<Record<string, unknown>>;
+  assert.equal(anchor[0]?.['summary'], null);
+  const locator = anchor[0]?.['locator'] as Record<string, unknown>;
+  assert.equal(locator['channel'], CHANNEL);
+  assert.equal(locator['shard'], undefined);
+  assert.equal(locator['seq'], undefined);
 });

@@ -96,6 +96,31 @@ export interface EventPointer {
   seq?: number;
 }
 
+/**
+ * 事件指针定位元数据窄投影（工位 8 A 路线）：只携一级真源物理定位冗余加速键，
+ * 不含 summary/key_points/gist/raw 等任何正文字段；卡上永不抄这份定位——
+ * 物理定位唯一来源＝二级事件条目，链式出处唯一，防同一地址两份记录漂移。
+ */
+export interface EventPointerMeta {
+  /** 权威：记录本条目 id（experience.id）。 */
+  readonly id: string;
+  /** 冗余：该经历所属通道。 */
+  readonly channel?: string;
+  /** 冗余：experiences/ 分片（'YYYY-MM'）。 */
+  readonly shard?: string;
+  /** 冗余：experiences/ 行号。 */
+  readonly seq?: number;
+}
+
+/** 事件条目指针元数据视图：事件回溯键＋版本＋指针组；事件正文字段一律不进此面。 */
+export interface EventPointersView {
+  /** 事件条目 id（同 EventRecord.id／卡面 eventId）。 */
+  readonly eventId: string;
+  /** 事件条目当前版本（同 EventRecord.version／卡面 eventVersion），供链头版本对照。 */
+  readonly version: number;
+  readonly pointers: readonly EventPointerMeta[];
+}
+
 /** 事件时间范围 —— 双轴不混（事何时开始 / 结束）。 */
 export interface EventTimeRange {
   /** 事何时开始。 */

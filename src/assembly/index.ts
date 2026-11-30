@@ -44,6 +44,14 @@ export interface ResultCard {
   readonly timeLabel: string;
   readonly herMarked: boolean;
   readonly vectorScore: number | null;
+  /**
+   * 甲′引用指针链（卡面露出，纯投影、存储零改动）：事件真源回溯键——
+   * 卡 → events 事件条目（eventId＋eventVersion）→ 经历锚点（anchorIds）。
+   * eventId/eventVersion/anchorIds 均为 mem_card 既有列的白名单投影，不回显别名/敏感词/正文。
+   */
+  readonly eventId: string;
+  readonly eventVersion: number;
+  readonly anchorIds: readonly string[];
   /** D-1 逐字引句证据；仅 hit 卡携带、校验通过才出现；端口不可用时整字段缺席。 */
   readonly quoteEvidence?: QuoteEvidence;
 }
@@ -192,6 +200,17 @@ export function nextStepOf(outcome: TwoStageOutcome): { action: NextStepAction; 
     : { action: 'rephrase', hint: '未找到相关记忆，建议换个说法。' };
 }
 
+/** 把 JSON 字符串数组安全解析为 string[]；非数组/非字符串元素一律剔除（与 host 投影同口径）。 */
+function toStringArray(json: string): readonly string[] {
+  try {
+    const parsed: unknown = JSON.parse(json);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((x): x is string => typeof x === 'string');
+  } catch {
+    return [];
+  }
+}
+
 /** AcceptedCard → ResultCard（纯白名单投影；herMarked=her 源证据）。 */
 export function resultCardOf(
   a: AcceptedCard,
@@ -209,6 +228,9 @@ export function resultCardOf(
     timeLabel: humanTimeLabel(a.card.occurredMs, atMs),
     herMarked: a.evidenceSources.includes('her'),
     vectorScore: a.vectorScore,
+    eventId: a.card.eventId,
+    eventVersion: a.card.eventVersion,
+    anchorIds: toStringArray(a.card.anchorJson),
     ...(evidence === undefined ? {} : { quoteEvidence: evidence }),
   };
 }
